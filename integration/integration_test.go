@@ -289,31 +289,82 @@ func TestRandomXMatchesDaemon(t *testing.T) {
 		}
 	}
 
-	// The verifier must recover when the daemon's seed is changed behind it.
-	other := hashValidation.NewRXVerifier(randomxURL)
-	if err := other.ForceSeedWithContext(ctx, []byte("some other seed")); err != nil {
-		t.Fatal(err)
-	}
-	hashingBlob, _ := support.GetBlockHashingBlob(bt.Template)
-	if _, err := rx.HashWithContext(ctx, hashingBlob, seed); err != nil {
-		t.Fatalf("hash after a foreign reseed: %v", err)
-	}
-
-	// CheckAlgorithm must agree with what the service reports and refuse the
-	// other variant.
 	info, err := rx.InfoWithContext(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherVariant := hashValidation.AlgorithmRX2
-	if info.Algorithm == hashValidation.AlgorithmRX2 {
-		otherVariant = hashValidation.AlgorithmRX0
+	// monerod's proof of work for this chain is RandomX v1.
+	if info.Algorithm != hashValidation.AlgorithmRX0 {
+		t.Fatalf("randomx-service defaults to %s; this chain needs %s", info.Algorithm, hashValidation.AlgorithmRX0)
 	}
-	if err := rx.CheckAlgorithm(ctx, info.Algorithm); err != nil {
-		t.Errorf("CheckAlgorithm(%s): %v", info.Algorithm, err)
+	if err := rx.CheckAlgorithm(ctx, hashValidation.AlgorithmRX0); err != nil {
+		t.Errorf("CheckAlgorithm(rx/0): %v", err)
 	}
-	if err := rx.CheckAlgorithm(ctx, otherVariant); !errors.Is(err, hashValidation.ErrAlgorithmMismatch) {
-		t.Errorf("CheckAlgorithm(%s) against a %s service: err = %v", otherVariant, info.Algorithm, err)
+	if err := rx.CheckAlgorithm(ctx, hashValidation.AlgorithmRX2); !errors.Is(err, hashValidation.ErrAlgorithmMismatch) {
+		t.Errorf("CheckAlgorithm(rx/2) on a verifier that gets rx/0: err = %v", err)
+	}
+
+	hashingBlob, _ := support.GetBlockHashingBlob(bt.Template)
+	rx0, err := rx.HashWithContext(ctx, hashingBlob, seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A service that selects the variant per request: asking for rx/0 must
+	// give the hash monerod agreed with above, and rx/2 a different one from
+	// the same seed. There is no chain to compare rx/2 against yet; its
+	// correctness is covered by the reference vectors.
+	if info.Supports(hashValidation.AlgorithmRX0) {
+		got, err := rx.HashAlgorithmWithContext(ctx, hashValidation.AlgorithmRX0, hashingBlob, seed)
+		if err != nil || !bytes.Equal(got, rx0) {
+			t.Errorf("explicit rx/0 = %x, %v; want %x", got, err, rx0)
+		}
+	}
+	if info.Supports(hashValidation.AlgorithmRX2) {
+		rx2, err := rx.HashAlgorithmWithContext(ctx, hashValidation.AlgorithmRX2, hashingBlob, seed)
+		if err != nil {
+			t.Fatalf("rx/2: %v", err)
+		}
+		if bytes.Equal(rx2, rx0) {
+			t.Errorf("rx/2 and rx/0 gave the same hash %x", rx0)
+		}
+		again, err := rx.HashAlgorithmWithContext(ctx, hashValidation.AlgorithmRX2, hashingBlob, seed)
+		if err != nil || !bytes.Equal(again, rx2) {
+			t.Errorf("rx/2 is not repeatable: %x then %x (%v)", rx2, again, err)
+		}
+		v2 := hashValidation.NewRXVerifier(randomxURL)
+		if err := v2.SetAlgorithm(hashValidation.AlgorithmRX2); err != nil {
+			t.Fatal(err)
+		}
+		if err := v2.CheckAlgorithm(ctx, hashValidation.AlgorithmRX2); err != nil {
+			t.Errorf("CheckAlgorithm(rx/2) on a verifier set to rx/2: %v", err)
+		}
+		got, err := v2.HashWithContext(ctx, hashingBlob, seed)
+		if err != nil || !bytes.Equal(got, rx2) {
+			t.Errorf("verifier set to rx/2 = %x, %v; want %x", got, err, rx2)
+		}
+	} else {
+		t.Logf("randomx-service %s does not offer rx/2; skipping that leg", info.RandomxService)
+	}
+
+	// The verifier must recover when its seed is evicted behind its back:
+	// another client pushes as many seeds as the service has slots.
+	slots := info.SeedSlots
+	if slots < 1 {
+		slots = 1
+	}
+	other := hashValidation.NewRXVerifier(randomxURL)
+	for i := 0; i < slots; i++ {
+		if err := other.ForceSeedWithContext(ctx, []byte(fmt.Sprintf("some other seed %d", i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	after, err := rx.HashWithContext(ctx, hashingBlob, seed)
+	if err != nil {
+		t.Fatalf("hash after the seed was evicted: %v", err)
+	}
+	if !bytes.Equal(after, rx0) {
+		t.Errorf("hash after the seed was evicted and pushed again = %x, want %x", after, rx0)
 	}
 }
 
