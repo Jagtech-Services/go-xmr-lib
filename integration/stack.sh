@@ -4,12 +4,16 @@
 #
 #   monerod            regtest, offline, fixed difficulty 1 (no sync, mines on demand)
 #   monero-wallet-rpc  pointed at that monerod
-#   randomx-service    for RandomX hashing
+#   randomx-service    for RandomX hashing, cache-only (no 2 GiB datasets)
 #
 # Nothing is kept between runs: all state lives in a fresh temporary directory.
 #
 #   MONERO_BIN           directory holding monerod and monero-wallet-rpc
-#   RANDOMX_SERVICE_BIN  path to the randomx-service binary
+#   RANDOMX_SERVICE_BIN  path to the randomx-service binary; the Jagtech fork
+#                        (github.com/Jagtech-Services/randomx-service) for the
+#                        rx/2 and seed slot coverage, though upstream works too
+#   RANDOMX_FLAGS        RandomX flags for it (default 10: JIT and hardware AES,
+#                        without the full dataset or large pages)
 #
 # The ports below are what `go test -tags integration ./integration` expects by
 # default; override them here and in the matching test environment variables.
@@ -20,6 +24,7 @@ set -euo pipefail
 DAEMON_PORT=${DAEMON_PORT:-28081}
 WALLET_PORT=${WALLET_PORT:-28083}
 RANDOMX_PORT=${RANDOMX_PORT:-39093}
+RANDOMX_FLAGS=${RANDOMX_FLAGS:-10}
 
 state=$(mktemp -d)
 mkdir "$state/chain" "$state/wallets"
@@ -42,7 +47,10 @@ trap cleanup EXIT
 	--rpc-bind-ip 127.0.0.1 --rpc-bind-port "$WALLET_PORT" --disable-rpc-login \
 	--wallet-dir "$state/wallets" --log-file "$state/wallet-rpc.log" &
 
-"$RANDOMX_SERVICE_BIN" -port "$RANDOMX_PORT" -threads 2 &
+# Cache-only on purpose: the default full-memory mode builds a 2 GiB dataset
+# for every seed, which takes longer than the library's request timeout on a
+# small machine and tests nothing extra about this library.
+"$RANDOMX_SERVICE_BIN" -port "$RANDOMX_PORT" -threads 2 -flags "$RANDOMX_FLAGS" &
 
 # Stop everything as soon as any one of them exits.
 wait -n
