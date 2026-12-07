@@ -11,11 +11,12 @@ import (
 // the request as sent, so repeating it cannot succeed. The rest describe the
 // state of the daemon or the transport, not the input.
 var (
-	// ErrBadSeed is a 422: the daemon holds a different seed.
+	// ErrBadSeed is a 422: the daemon does not hold the requested seed.
 	ErrBadSeed = errors.New("seed in the hashing daemon does not match provided seed")
 	// ErrNotInitialized is a 403: the daemon has not been seeded.
 	ErrNotInitialized = errors.New("hashing daemon not initialized")
-	// ErrInvalidBody is a 400: the request body is malformed.
+	// ErrInvalidBody is a 400: the request body is malformed, or the daemon
+	// does not know the requested variant.
 	ErrInvalidBody = errors.New("invalid body")
 	// ErrBadHeader is a 415: the Content-Type header was refused.
 	ErrBadHeader = errors.New("bad content-type header")
@@ -26,8 +27,12 @@ var (
 	ErrInvalidResponse = errors.New("unhandled response from verification daemon")
 	// ErrEmptySeed is returned without touching the wire for a zero-length seed.
 	ErrEmptySeed = errors.New("seed is empty")
-	// ErrAlgorithmMismatch is returned by CheckAlgorithm.
+	// ErrAlgorithmMismatch is returned by CheckAlgorithm, and by a hash call
+	// whose response does not confirm the variant that was asked for.
 	ErrAlgorithmMismatch = errors.New("verification daemon runs a different RandomX variant")
+	// ErrUnknownAlgorithm is returned without touching the wire for a variant
+	// name other than AlgorithmRX0 and AlgorithmRX2.
+	ErrUnknownAlgorithm = errors.New("unknown RandomX variant")
 )
 
 // StatusError is the error for every non-success HTTP status from the daemon.

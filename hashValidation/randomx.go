@@ -105,18 +105,25 @@ type RXVerifier struct {
 	httpSession *http.Client
 	uri         string
 
-	// seedMu guards currentSeed. RXVerifier instances are shared across
-	// go-crypto-pool's multi-goroutine validation pool, so every read and
-	// write of currentSeed has to be synchronized. It is an RWMutex because
-	// the common case by far is Hash observing a seed that already matches
-	// (a pure read); a plain Mutex would serialize otherwise fully parallel
-	// Hash calls on that path.
-	seedMu      sync.RWMutex
-	currentSeed []byte
-	// seedGen counts successful POST /seed calls made by this verifier. It is
-	// guarded by seedMu and lets a goroutine that queued up behind another
-	// goroutine's reseed tell that the reseed it wanted has already happened.
+	// seedMu guards seeds, seedSlots, seedGen and algorithm. RXVerifier
+	// instances are shared across go-crypto-pool's multi-goroutine validation
+	// pool, so every read and write of them has to be synchronized. It is an
+	// RWMutex because the common case by far is Hash observing a seed that is
+	// already known to be loaded (a pure read); a plain Mutex would serialize
+	// otherwise fully parallel Hash calls on that path.
+	seedMu sync.RWMutex
+	// seeds are the seeds this verifier believes the daemon holds, most
+	// recently pushed first, at most seedSlots of them.
+	seeds     []knownSeed
+	seedSlots int
+	// seedGen counts successful POST /seed calls made by this verifier. Each
+	// known seed records the count at which it was pushed, which lets a
+	// goroutine that queued up behind another goroutine's reseed tell that
+	// the reseed it wanted has already happened.
 	seedGen uint64
+	// algorithm is the variant HashWithContext asks for; empty leaves the
+	// choice to the daemon.
+	algorithm string
 
 	// reseedLock serializes POST /seed. randomx-service's /seed is exclusive
 	// on the daemon side (it pauses every hash until the cache is rebuilt),
@@ -124,6 +131,14 @@ type RXVerifier struct {
 	// validation N times over. It is a 1-slot channel rather than a mutex so
 	// a waiter can still give up when its context is done.
 	reseedLock chan struct{}
+}
+
+// knownSeed is a seed the daemon is believed to hold, and the value of
+// RXVerifier.seedGen when this verifier pushed it (0 if it was only declared
+// with SetCurrentSeed).
+type knownSeed struct {
+	seed []byte
+	gen  uint64
 }
 
 // NewRXVerifier returns a RXVerifier instance, which is used to wrap a connection to the RandomX verificaton daemon.
@@ -181,6 +196,7 @@ func NewRXVerifierWithTransport(server string, timeout time.Duration, transport 
 			Transport: transport,
 		},
 		uri:        strings.TrimRight(server, "/"),
+		seedSlots:  1,
 		reseedLock: make(chan struct{}, 1),
 	}
 }
@@ -206,22 +222,49 @@ func (s *RXVerifier) Hash(input []byte, seed []byte) ([]byte, error) {
 // HashWithContext sends input to the verification daemon and returns the raw
 // 32 byte RandomX hash, aborting the request as soon as ctx is done.
 //
-// What is returned is the RAW RandomX hash for whichever variant the daemon
-// behind this verifier runs (see CheckAlgorithm). It is not a PoW commitment:
-// where the chain compares a commitment against the difficulty, pass the
-// result through Commitment.
+// What is returned is the RAW RandomX hash for the variant chosen with
+// SetAlgorithm, or for the daemon's default variant if none was chosen (see
+// CheckAlgorithm). Use HashAlgorithmWithContext to pick the variant per call.
+// It is not a PoW commitment: where the chain compares a commitment against
+// the difficulty, pass the result through Commitment.
 //
 // A non-nil error never means "the share is invalid". ErrInvalidBody,
 // ErrPayloadTooLarge and ErrBadHeader mean the request itself was rejected and
 // will be rejected again; every other error is an infrastructure failure. The
 // returned hash is non-nil and exactly HashSize bytes whenever err is nil.
 //
-// The daemon holds one global seed. If it turns out not to hold the seed this
-// call needs (it restarted and answers 403, or something else reseeded it and
-// it answers 422) the seed is pushed again and the hash retried exactly once.
-// Hashing against two different seeds through one daemon therefore works but
-// reseeds on every switch; run one daemon per seed if both are needed at once.
+// If the daemon turns out not to hold the seed this call needs (it restarted
+// and answers 403, or the seed was evicted or never pushed and it answers
+// 422) the seed is pushed again and the hash retried exactly once.
+//
+// Upstream randomx-service holds one seed, so hashing against two seeds
+// through it rebuilds the dataset on every switch. The Jagtech fork holds
+// several (see SetSeedSlots), which makes alternating between that many seeds
+// free.
 func (s *RXVerifier) HashWithContext(ctx context.Context, input []byte, seed []byte) ([]byte, error) {
+	return s.hash(ctx, s.Algorithm(), input, seed)
+}
+
+// HashAlgorithmWithContext is HashWithContext for an explicit RandomX variant
+// (AlgorithmRX0 or AlgorithmRX2), regardless of SetAlgorithm. It lets one
+// verifier, and one daemon, validate work on both sides of a fork: route each
+// share by the variant of the block it was mined for.
+//
+// The daemon must be one that selects the variant per request and confirms
+// it, such as the Jagtech fork of randomx-service from v1.1.0. If the
+// response does not confirm the requested variant the hash is discarded and
+// an error wrapping ErrAlgorithmMismatch is returned, so an older daemon that
+// ignores the request can never have its rx/0 hash mistaken for rx/2.
+func (s *RXVerifier) HashAlgorithmWithContext(ctx context.Context, algorithm string, input []byte, seed []byte) ([]byte, error) {
+	if !knownAlgorithm(algorithm) {
+		return nil, fmt.Errorf("%w: %q", ErrUnknownAlgorithm, algorithm)
+	}
+	return s.hash(ctx, algorithm, input, seed)
+}
+
+// hash implements the Hash* methods. An empty algorithm leaves the variant to
+// the daemon.
+func (s *RXVerifier) hash(ctx context.Context, algorithm string, input []byte, seed []byte) ([]byte, error) {
 	if len(seed) == 0 {
 		return nil, ErrEmptySeed
 	}
@@ -232,14 +275,14 @@ func (s *RXVerifier) HashWithContext(ctx context.Context, input []byte, seed []b
 		}
 		gen, _ = s.seedState(seed)
 	}
-	hash, err := s.doHash(ctx, input, seed)
+	hash, err := s.doHash(ctx, algorithm, input, seed)
 
 	// PRODUCTION INCIDENT (2026-10-11, jagtech sxmr/Tari leaf fleet): the
 	// check above only catches a seed CHANGE from this verifier's own point of
 	// view. If randomx-service restarts underneath this process it answers
-	// every /hash with 403 until it is seeded again, and if anything else
-	// reseeds it, it answers 422 -- while this verifier's cache still says the
-	// seed was pushed. There is no reconnect event to hook for an HTTP client,
+	// every /hash with 403 until it is seeded again, and if the seed was
+	// evicted (another client pushed more seeds than the daemon has slots) it
+	// answers 422 -- while this verifier's cache still says the seed is there. There is no reconnect event to hook for an HTTP client,
 	// so those two statuses are the only signal that the cache is stale. Push
 	// the seed unconditionally and retry once. Deterministic request errors
 	// (400/413/415) are never retried.
@@ -247,7 +290,7 @@ func (s *RXVerifier) HashWithContext(ctx context.Context, input []byte, seed []b
 		if rerr := s.reseed(ctx, seed, gen, true); rerr != nil {
 			return nil, rerr
 		}
-		return s.doHash(ctx, input, seed)
+		return s.doHash(ctx, algorithm, input, seed)
 	}
 	return hash, err
 }
@@ -255,13 +298,16 @@ func (s *RXVerifier) HashWithContext(ctx context.Context, input []byte, seed []b
 // doHash issues the actual POST /hash request and decodes the response. It
 // assumes the caller has already ensured (or deliberately skipped ensuring)
 // that the daemon has the right seed loaded.
-func (s *RXVerifier) doHash(ctx context.Context, input []byte, seed []byte) ([]byte, error) {
+func (s *RXVerifier) doHash(ctx context.Context, algorithm string, input []byte, seed []byte) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.uri+"/hash", bytes.NewReader(input))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/x.randomx+bin")
 	req.Header.Set("RandomX-Seed", hex.EncodeToString(seed))
+	if algorithm != "" {
+		req.Header.Set(algorithmHeader, algorithm)
+	}
 	resp, err := s.httpSession.Do(req)
 	if err != nil {
 		return nil, err
@@ -269,6 +315,14 @@ func (s *RXVerifier) doHash(ctx context.Context, input []byte, seed []byte) ([]b
 	defer drainAndClose(resp)
 	switch resp.StatusCode {
 	case http.StatusOK:
+		// A daemon that predates the header ignores it and answers with its
+		// only variant. Whatever came back is then not what was asked for.
+		if got := resp.Header.Get(algorithmHeader); algorithm != "" && !strings.EqualFold(got, algorithm) {
+			if got == "" {
+				got = "no " + algorithmHeader + " response header (daemon does not select the variant per request)"
+			}
+			return nil, fmt.Errorf("%w: %s was asked for %s and answered with %s", ErrAlgorithmMismatch, s.uri, algorithm, got)
+		}
 		b, err := io.ReadAll(io.LimitReader(resp.Body, maxHashBody))
 		if err != nil {
 			return nil, err
@@ -304,8 +358,8 @@ func (s *RXVerifier) NewSeed(input []byte) error {
 // NewSeedWithContext sets the seed value into the remote daemon and updates the
 // local seed directly, aborting the request as soon as ctx is done.
 //
-// This is a no-op (returns nil without touching the wire) when input already
-// equals this verifier's cached seed: that is the steady-state optimization
+// This is a no-op (returns nil without touching the wire) when input is
+// already one of the seeds this verifier believes the daemon holds: that is the steady-state optimization
 // this type exists for (don't re-POST the same seed on every job fetch). Use
 // ForceSeedWithContext to push regardless of the cache.
 func (s *RXVerifier) NewSeedWithContext(ctx context.Context, input []byte) error {
@@ -333,11 +387,11 @@ func (s *RXVerifier) ForceSeedWithContext(ctx context.Context, input []byte) err
 
 // reseed pushes seed to the daemon, one caller at a time.
 //
-// observedGen is the seedGen the caller saw when it decided a reseed was
-// needed. Once the caller holds the lock, a cache that matches seed means
-// another goroutine got there first, and the push is skipped -- unless force
-// is set and nothing has been pushed since observedGen, which is the case
-// where the cache is what is stale.
+// observedGen is what seedState reported for seed when the caller decided a
+// reseed was needed. Once the caller holds the lock, a cache that holds seed
+// means another goroutine got there first, and the push is skipped -- unless
+// force is set and seed has not been pushed again since observedGen, which is
+// the case where the cache is what is stale.
 func (s *RXVerifier) reseed(ctx context.Context, seed []byte, observedGen uint64, force bool) error {
 	select {
 	case s.reseedLock <- struct{}{}:
@@ -369,8 +423,8 @@ func (s *RXVerifier) postSeedWithContext(ctx context.Context, input []byte) erro
 	switch resp.StatusCode {
 	case http.StatusNoContent:
 		s.seedMu.Lock()
-		s.currentSeed = bytes.Clone(input)
 		s.seedGen++
+		s.rememberSeedLocked(input, s.seedGen)
 		s.seedMu.Unlock()
 		return nil
 	case http.StatusBadRequest:
@@ -418,50 +472,169 @@ func (s *RXVerifier) InfoWithContext(ctx context.Context) (*ValidatorInfo, error
 	return retVal, nil
 }
 
-// CheckAlgorithm asks the daemon which RandomX variant it runs and returns an
-// error wrapping ErrAlgorithmMismatch unless it is want (AlgorithmRX0 or
-// AlgorithmRX2).
+// algorithmHeader selects the RandomX variant of a /hash request and reports
+// the variant used in its response.
+const algorithmHeader = "RandomX-Algorithm"
+
+func knownAlgorithm(algorithm string) bool {
+	return algorithm == AlgorithmRX0 || algorithm == AlgorithmRX2
+}
+
+// SetAlgorithm chooses the RandomX variant HashWithContext (and Hash) ask the
+// daemon for: AlgorithmRX0 or AlgorithmRX2. An empty string, the default,
+// sends no choice and leaves it to the daemon, which is the only mode an
+// upstream randomx-service understands.
 //
-// A verifier is bound to one daemon and a daemon runs one variant, so a caller
-// that has to validate both rx/0 and rx/2 work across a fork holds one
-// verifier per variant and routes each share by its job's variant. Call this
-// once at startup for each so a verifier pointed at the wrong daemon fails
-// loudly instead of rejecting every share.
+// See HashAlgorithmWithContext for what the daemon has to support.
+func (s *RXVerifier) SetAlgorithm(algorithm string) error {
+	if algorithm != "" && !knownAlgorithm(algorithm) {
+		return fmt.Errorf("%w: %q", ErrUnknownAlgorithm, algorithm)
+	}
+	s.seedMu.Lock()
+	defer s.seedMu.Unlock()
+	s.algorithm = algorithm
+	return nil
+}
+
+// Algorithm returns the variant set with SetAlgorithm, or "" if the choice is
+// left to the daemon.
+func (s *RXVerifier) Algorithm() string {
+	s.seedMu.RLock()
+	defer s.seedMu.RUnlock()
+	return s.algorithm
+}
+
+// CheckAlgorithm asks the daemon whether HashWithContext on this verifier
+// yields want (AlgorithmRX0 or AlgorithmRX2) and returns an error wrapping
+// ErrAlgorithmMismatch if not.
+//
+// With no variant chosen (see SetAlgorithm) that means want is the daemon's
+// default. With one chosen, it must be want and the daemon must list it among
+// the variants it selects per request. Call this once at startup so a
+// verifier pointed at the wrong daemon, or at one too old to serve rx/2,
+// fails loudly instead of rejecting every share.
 func (s *RXVerifier) CheckAlgorithm(ctx context.Context, want string) error {
 	info, err := s.InfoWithContext(ctx)
 	if err != nil {
 		return err
 	}
-	if info.Algorithm != want {
-		return fmt.Errorf("%w: %s runs %q, want %q", ErrAlgorithmMismatch, s.uri, info.Algorithm, want)
+	chosen := s.Algorithm()
+	if chosen == "" {
+		if info.Algorithm != want {
+			return fmt.Errorf("%w: %s defaults to %q, want %q", ErrAlgorithmMismatch, s.uri, info.Algorithm, want)
+		}
+		return nil
+	}
+	if chosen != want {
+		return fmt.Errorf("%w: verifier is set to %q, want %q", ErrAlgorithmMismatch, chosen, want)
+	}
+	if !info.Supports(want) {
+		return fmt.Errorf("%w: %s does not select the variant per request (it offers %q, default %q), want %q",
+			ErrAlgorithmMismatch, s.uri, info.Algorithms, info.Algorithm, want)
 	}
 	return nil
+}
+
+// SetSeedSlots tells the verifier how many seeds the daemon holds at once
+// (-seeds on the Jagtech fork of randomx-service; upstream holds 1, which is
+// also the default here). The verifier then remembers that many pushed seeds
+// and stops re-POSTing /seed when calls alternate between them.
+//
+// A value that is too high is safe: a seed the daemon no longer holds answers
+// 422 and is pushed again. Values below 1 are treated as 1.
+func (s *RXVerifier) SetSeedSlots(n int) {
+	if n < 1 {
+		n = 1
+	}
+	s.seedMu.Lock()
+	defer s.seedMu.Unlock()
+	s.seedSlots = n
+	if len(s.seeds) > n {
+		s.seeds = s.seeds[:n]
+	}
+}
+
+// SeedSlots returns the number of seeds this verifier tracks; see
+// SetSeedSlots.
+func (s *RXVerifier) SeedSlots() int {
+	s.seedMu.RLock()
+	defer s.seedMu.RUnlock()
+	return s.seedSlots
+}
+
+// AdoptSeedSlots reads the daemon's seed slot count from /info and applies it
+// with SetSeedSlots. A daemon that does not report one holds a single seed.
+// It returns the count that was applied.
+func (s *RXVerifier) AdoptSeedSlots(ctx context.Context) (int, error) {
+	info, err := s.InfoWithContext(ctx)
+	if err != nil {
+		return 0, err
+	}
+	n := info.SeedSlots
+	if n < 1 {
+		n = 1
+	}
+	s.SetSeedSlots(n)
+	return n, nil
 }
 
 // SetCurrentSeed is used to overwrite the current seed in an RXVerifier setup, this is largely for multithreaded
 // implementations where multiple clients need to synchronize their seed across instances together.
 //
-// The seed is copied, so the caller may reuse input afterwards.
+// It replaces everything the verifier believes about the daemon's seeds with
+// input alone, without touching the wire. The seed is copied, so the caller
+// may reuse input afterwards.
 func (s *RXVerifier) SetCurrentSeed(input []byte) {
 	s.seedMu.Lock()
 	defer s.seedMu.Unlock()
-	s.currentSeed = bytes.Clone(input)
+	s.seeds = s.seeds[:0]
+	if input != nil {
+		s.seeds = append(s.seeds, knownSeed{seed: bytes.Clone(input)})
+	}
 }
 
-// CurrentSeed returns a copy of the seed this verifier believes the daemon is
-// currently loaded with. It is safe for concurrent use.
+// CurrentSeed returns a copy of the seed this verifier most recently pushed to
+// the daemon (or was given with SetCurrentSeed), or nil. It is safe for
+// concurrent use.
 func (s *RXVerifier) CurrentSeed() []byte {
 	s.seedMu.RLock()
 	defer s.seedMu.RUnlock()
-	return bytes.Clone(s.currentSeed)
+	if len(s.seeds) == 0 {
+		return nil
+	}
+	return bytes.Clone(s.seeds[0].seed)
 }
 
-// seedState reports the current reseed generation and whether seed is already
-// the verifier's current seed, under the read lock.
+// seedState reports, under the read lock, whether seed is one of the seeds the
+// daemon is believed to hold and, if so, the generation it was pushed at.
 func (s *RXVerifier) seedState(seed []byte) (gen uint64, matches bool) {
 	s.seedMu.RLock()
 	defer s.seedMu.RUnlock()
-	return s.seedGen, s.currentSeed != nil && bytes.Equal(seed, s.currentSeed)
+	for i := range s.seeds {
+		if bytes.Equal(seed, s.seeds[i].seed) {
+			return s.seeds[i].gen, true
+		}
+	}
+	return 0, false
+}
+
+// rememberSeedLocked records seed as the most recently pushed one, dropping
+// the oldest entries beyond seedSlots. Callers hold seedMu for writing.
+//
+// Eviction is by push order. The daemon evicts by last use instead, so the
+// two can disagree about which seed went; that costs one 422 and one extra
+// push, never a wrong hash, because every request names its seed.
+func (s *RXVerifier) rememberSeedLocked(seed []byte, gen uint64) {
+	kept := s.seeds[:0]
+	for _, k := range s.seeds {
+		if !bytes.Equal(k.seed, seed) {
+			kept = append(kept, k)
+		}
+	}
+	s.seeds = append([]knownSeed{{seed: bytes.Clone(seed), gen: gen}}, kept...)
+	if len(s.seeds) > s.seedSlots {
+		s.seeds = s.seeds[:s.seedSlots]
+	}
 }
 
 // drainAndClose closes resp.Body on every code path, first draining a bounded

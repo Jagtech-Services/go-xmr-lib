@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -269,39 +270,92 @@ func TestCommitmentReferenceVector(t *testing.T) {
 }
 
 // TestReferenceVectorsAgainstLiveDaemon checks the reference vectors against a
-// real randomx-service. It reads the variant from /info, so the same test
-// covers an rx/0 daemon and an rx/2 one.
+// real randomx-service: for its default variant with no choice made, and, if
+// the daemon selects the variant per request, for every variant it offers.
+// The same test therefore covers an upstream rx/0 daemon and the Jagtech fork.
 //
 // Set RANDOMX_SERVICE_ADDR to run it. It reseeds the daemon, so do not point
-// it at one that is serving production traffic.
+// it at one that is serving production traffic. Set RANDOMX_REQUIRE_ALGORITHMS
+// to a comma separated list (for example "rx/0,rx/2") to fail unless the
+// daemon offers all of them, so a CI job cannot silently test less than it
+// meant to.
 func TestReferenceVectorsAgainstLiveDaemon(t *testing.T) {
 	addr := os.Getenv("RANDOMX_SERVICE_ADDR")
 	if addr == "" {
 		t.Skip("RANDOMX_SERVICE_ADDR not set; skipping RandomX reference vectors against a live randomx-service")
 	}
+	ctx := context.Background()
 	v := NewRXVerifier(addr)
-	info, err := v.InfoWithContext(context.Background())
+	info, err := v.InfoWithContext(ctx)
 	if err != nil {
 		t.Fatalf("randomx-service at %s is not reachable: %v", addr, err)
 	}
-	if info.Algorithm != AlgorithmRX0 && info.Algorithm != AlgorithmRX2 {
-		t.Fatalf("daemon reports algorithm %q; no reference vectors for it", info.Algorithm)
+	t.Logf("daemon %s: default %q, offers %q, %d seed slot(s)", info.RandomxService, info.Algorithm, info.Algorithms, info.SeedSlots)
+	if require := os.Getenv("RANDOMX_REQUIRE_ALGORITHMS"); require != "" {
+		for _, alg := range strings.Split(require, ",") {
+			if !info.Supports(strings.TrimSpace(alg)) {
+				t.Fatalf("daemon does not offer %q (it offers %q)", alg, info.Algorithms)
+			}
+		}
 	}
-	for i, vec := range referenceVectors {
-		input := []byte(vec.input)
-		if vec.hexInput {
-			input, _ = hex.DecodeString(vec.input)
+	if _, err := v.AdoptSeedSlots(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	want := func(i int, algorithm string) string {
+		if algorithm == AlgorithmRX2 {
+			return referenceVectors[i].rx2
 		}
-		want := vec.rx0
-		if info.Algorithm == AlgorithmRX2 {
-			want = vec.rx2
+		return referenceVectors[i].rx0
+	}
+	run := func(name, algorithm, expect string) {
+		t.Run(name, func(t *testing.T) {
+			for i, vec := range referenceVectors {
+				input := []byte(vec.input)
+				if vec.hexInput {
+					input, _ = hex.DecodeString(vec.input)
+				}
+				var got []byte
+				var err error
+				if algorithm == "" {
+					got, err = v.HashWithContext(ctx, input, []byte(vec.key))
+				} else {
+					got, err = v.HashAlgorithmWithContext(ctx, algorithm, input, []byte(vec.key))
+				}
+				if err != nil {
+					t.Fatalf("vector %d: %v", i, err)
+				}
+				if hex.EncodeToString(got) != want(i, expect) {
+					t.Errorf("vector %d (%s): got %x, want %s", i, expect, got, want(i, expect))
+				}
+			}
+		})
+	}
+
+	if info.Algorithm != AlgorithmRX0 && info.Algorithm != AlgorithmRX2 {
+		t.Fatalf("daemon reports default algorithm %q; no reference vectors for it", info.Algorithm)
+	}
+	run("default", "", info.Algorithm)
+	for _, alg := range info.Algorithms {
+		if alg != AlgorithmRX0 && alg != AlgorithmRX2 {
+			t.Errorf("daemon offers %q; no reference vectors for it", alg)
+			continue
 		}
-		got, err := v.HashWithContext(context.Background(), input, []byte(vec.key))
+		run(alg, alg, alg)
+	}
+
+	// The two test keys must both still be resident if the daemon has the
+	// slots for them: hashing them again may not need another POST /seed.
+	if info.SeedSlots >= 2 {
+		after, err := v.InfoWithContext(ctx)
 		if err != nil {
-			t.Fatalf("vector %d: %v", i, err)
+			t.Fatal(err)
 		}
-		if hex.EncodeToString(got) != want {
-			t.Errorf("vector %d (%s): got %x, want %s", i, info.Algorithm, got, want)
+		held := strings.Join(after.Seeds, ",")
+		for _, key := range []string{"test key 000", "test key 001"} {
+			if !strings.Contains(held, hex.EncodeToString([]byte(key))) {
+				t.Errorf("daemon with %d seed slots no longer holds %q; it holds %q", after.SeedSlots, key, after.Seeds)
+			}
 		}
 	}
 }
