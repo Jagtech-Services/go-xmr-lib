@@ -134,35 +134,45 @@ func TestSendXMR_ContextTimeoutIsAmbiguous(t *testing.T) {
 	}
 }
 
-// TestSendXMR_NonSuccessStatusIsDistinctError covers a mock server returning a non-2xx
-// status. This must produce a distinct status-code error (not a generic JSON-decode
-// error) and must NOT be classified as ErrAmbiguousBroadcast: a clean HTTP-level
-// rejection with a readable body is a definitive outcome, not an ambiguous one.
-func TestSendXMR_NonSuccessStatusIsDistinctError(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte("internal server error: wallet is locked"))
-	}))
-	defer server.Close()
+// TestSendXMR_NonSuccessStatus covers a mock server returning a non-2xx status. Both
+// classes must produce a distinct status-code error carrying a snippet of the body.
+// A 4xx is the wallet (or a proxy) refusing the request, which is a definitive
+// outcome. A 5xx is not: a gateway that timed out on a wallet which went on to relay
+// answers 502/504, so it must be classified as ErrAmbiguousBroadcast.
+func TestSendXMR_NonSuccessStatus(t *testing.T) {
+	for status, wantAmbiguous := range map[int]bool{
+		http.StatusBadRequest:          false,
+		http.StatusUnauthorized:        false,
+		http.StatusNotFound:            false,
+		http.StatusInternalServerError: true,
+		http.StatusBadGateway:          true,
+		http.StatusGatewayTimeout:      true,
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte("wallet is locked"))
+		}))
+		withMoneroWalletEnv(t, server.URL)
 
-	withMoneroWalletEnv(t, server.URL)
-
-	_, err := SendXMR(context.Background(), XMRWalletTransfer{
-		Destinations: []XMRPayment{{Amount: 100, Address: "someaddress"}},
-		Priority:     1,
-		RingSize:     16,
-	})
-	if err == nil {
-		t.Fatal("SendXMR() expected an error due to non-2xx status, got nil")
-	}
-	if errors.Is(err, ErrAmbiguousBroadcast) {
-		t.Errorf("SendXMR() error = %v, a clean non-2xx status must NOT be classified as ErrAmbiguousBroadcast", err)
-	}
-	if !strings.Contains(err.Error(), strconv.Itoa(http.StatusInternalServerError)) {
-		t.Errorf("SendXMR() error = %v, want it to mention the HTTP status code %d", err, http.StatusInternalServerError)
-	}
-	if !strings.Contains(err.Error(), "wallet is locked") {
-		t.Errorf("SendXMR() error = %v, want it to include a snippet of the response body", err)
+		_, err := SendXMR(context.Background(), XMRWalletTransfer{
+			Destinations: []XMRPayment{{Amount: 100, Address: "someaddress"}},
+			Priority:     1,
+			RingSize:     16,
+		})
+		server.Close()
+		if err == nil {
+			t.Fatalf("HTTP %d: expected an error, got nil", status)
+		}
+		if got := errors.Is(err, ErrAmbiguousBroadcast); got != wantAmbiguous {
+			t.Errorf("HTTP %d: ambiguous = %v, want %v (err = %v)", status, got, wantAmbiguous, err)
+		}
+		var httpErr *HTTPError
+		if !errors.As(err, &httpErr) || httpErr.StatusCode != status {
+			t.Errorf("HTTP %d: err = %v, want an *HTTPError carrying the status", status, err)
+		}
+		if !strings.Contains(err.Error(), strconv.Itoa(status)) || !strings.Contains(err.Error(), "wallet is locked") {
+			t.Errorf("HTTP %d: err = %v, want the status code and a snippet of the body", status, err)
+		}
 	}
 }
 

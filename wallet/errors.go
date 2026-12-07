@@ -1,73 +1,76 @@
 package wallet
 
 import (
-	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
-	"io"
 	"net"
 	"strings"
-	"syscall"
+
+	"github.com/Jagtech-Services/go-xmr-lib/internal/jsonrpc"
 )
 
 // ErrAmbiguousBroadcast is returned (wrapped) by SendXMR when the outcome of a transfer
-// request is genuinely unknown: the request may have reached monero-wallet-rpc and been
-// relayed/broadcast, but we were unable to confirm this because of a timeout, cancellation,
-// connection reset, or a response that was cut off mid-read. Callers MUST NOT assume the
-// transfer did not happen in this case -- use GetTransferByTxid/GetTransfers (keyed on a
-// PaymentID set on the original request, or on a tx_hash captured from a prior successful
-// response) to reconcile before retrying, to avoid double-spending funds.
+// request is unknown: the request may have reached monero-wallet-rpc and been
+// relayed/broadcast, but that could not be confirmed. Callers MUST NOT assume the
+// transfer did not happen in this case -- reconcile with GetTransfers (matching on
+// destination and amount) before retrying, to avoid paying twice.
 //
-// Use errors.Is(err, ErrAmbiguousBroadcast) to detect this condition.
+// Use errors.Is(err, ErrAmbiguousBroadcast) to detect this condition. The underlying
+// cause stays reachable through errors.Is / errors.As as well.
 var ErrAmbiguousBroadcast = errors.New("xmr wallet rpc: ambiguous result, transaction may have been broadcast")
 
-// isAmbiguousTransportError reports whether err represents a class of failure where we
-// genuinely can't tell if monero-wallet-rpc processed (and possibly relayed) the request
-// before the failure occurred: context deadline/cancellation, a net.Error that reports
-// Timeout(), or a connection-reset/EOF-mid-response style error. It deliberately does NOT
-// match plain JSON-marshal errors (those never leave the process) or clean non-2xx/JSON-RPC
-// error responses (the wallet definitively rejected the request and told us so).
-func isAmbiguousTransportError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-		return true
-	}
-	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
-		return true
-	}
-	// io.EOF/io.ErrUnexpectedEOF here means the connection was closed/cut in the middle of
-	// (or before) reading the response, after the request had already gone out over the
-	// wire -- we cannot tell whether the wallet processed it.
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return true
-	}
-	if errors.Is(err, syscall.ECONNRESET) {
-		return true
-	}
-	// Fallback substring detection: on some platforms/transports a connection reset or
-	// broken pipe surfaces only as a formatted *net.OpError string rather than a typed
-	// syscall.Errno we can errors.Is against.
-	msg := err.Error()
-	if strings.Contains(msg, "connection reset by peer") || strings.Contains(msg, "broken pipe") {
-		return true
-	}
-	return false
-}
-
-// wrapIfAmbiguous wraps err so that errors.Is(result, ErrAmbiguousBroadcast) is true AND
-// errors.Is(result, err) (the original cause) is true, if and only if err looks like one of
-// the ambiguous-outcome cases described on isAmbiguousTransportError. Otherwise err is
-// returned unchanged.
-func wrapIfAmbiguous(err error) error {
-	if !isAmbiguousTransportError(err) {
+// classifyTransferError wraps err in ErrAmbiguousBroadcast unless it belongs to
+// one of the few classes where the wallet is known not to have relayed.
+//
+// The default is "ambiguous" on purpose. Enumerating the ambiguous failures
+// instead means every transport error nobody thought of is treated as a clean
+// failure and retried, and a retried transfer is a double payment.
+func classifyTransferError(err error) error {
+	if transferDefinitelyNotRelayed(err) {
 		return err
 	}
 	return &ambiguousBroadcastError{cause: err}
 }
 
-// ambiguousBroadcastError wraps an underlying transport-level error while also exposing
+func transferDefinitelyNotRelayed(err error) bool {
+	var transport *jsonrpc.TransportError
+	if !errors.As(err, &transport) {
+		var httpErr *jsonrpc.HTTPError
+		if errors.As(err, &httpErr) {
+			// A 4xx is the wallet (or a proxy) refusing the request. A 5xx can
+			// be a gateway timing out on a wallet that went on to relay.
+			return httpErr.StatusCode >= 400 && httpErr.StatusCode < 500
+		}
+		var respErr *jsonrpc.ResponseError
+		if errors.As(err, &respErr) {
+			return false // the wallet got the request; what it did is unknown
+		}
+		return true // failed before anything was handed to the transport
+	}
+
+	// No response. The request cannot have been processed if the connection
+	// was never established.
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var certErr *tls.CertificateVerificationError
+	var unknownAuthority x509.UnknownAuthorityError
+	var hostnameErr x509.HostnameError
+	if errors.As(err, &certErr) || errors.As(err, &unknownAuthority) || errors.As(err, &hostnameErr) {
+		return true
+	}
+	// net/http refuses these before dialing and has no typed error for them.
+	msg := err.Error()
+	return strings.Contains(msg, "unsupported protocol scheme") || strings.Contains(msg, "no Host in request URL")
+}
+
+// ambiguousBroadcastError wraps an underlying error while also exposing
 // ErrAmbiguousBroadcast via Unwrap, so callers can use errors.Is against either.
 type ambiguousBroadcastError struct {
 	cause error
