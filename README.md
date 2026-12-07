@@ -1,27 +1,97 @@
 # go-xmr-lib
-Golang library for supporting RPC communication with Monero based daemons and RPC wallets
 
-# CNUtil
-* address_decode - Complete, all address decoding steps are working properly
-* convert_blob - Implemented as GetBlockHashingBlob - This function generates the actual hashable string from a block struct
-* construct_block_blob - Implemented as ParseBlockFromTemplateBlob - This function generates the internal block struct from a block template
-* get_block_id - TODO - Keccak256 over the block blob data.  Pack it all together then run the hash
+Go library for Monero pool software: block template handling, address
+validation, RandomX hash verification through
+[randomx-service](https://github.com/tevador/randomx-service), and JSON-RPC
+clients for `monerod` and `monero-wallet-rpc`.
 
+```
+go get github.com/Jagtech-Services/go-xmr-lib
+```
 
-The following are API calls, and likely need to be built as part of a larger RPC library, though this project is fine to contain them based on the face this is a general XMR lib, it may be worth extracting into it's own library in the future depending on changes to the RPC protocols.  
-Should implement these as a common library going forwards with consideration, some are JSON-RPC, some are direct GET/POST calls, so that needs to be reviewed against the docs, linked in each subsection
-For JsonRPC, use a two-stage decoder that can decode the json RPC error wrapper, then export the actual decoded object as a go struct.
-#TODO - Daemon
-* Docs - https://web.getmonero.org/resources/developer-guides/daemon-rpc.html
-* getblockheaderbyhash - Primarily used in the payment loop, can wait for backend impl
-* getblockheaderbyheight - Unused
-* getlastblockheader - Used in blockmanager and Backend
-* submitblock - BlockRepeater and main pool (submits blocks)
-* getblocktemplate - Used in main pool loops to get the block `templates`
+## Packages
 
-#TODO - Wallet
-* Docs - https://www.getmonero.org/resources/developer-guides/wallet-rpc.html
-* getbalance - Gets the balance of the wallet
-* getheight - Gets the current height of the wallet, should be the same as the current highest BT
-* store - Saves the wallet to disk in case of shutdown (Should be run on cron.)
-* transfer - The actual transfer function that sends money around.
+| Package | What it does |
+|---|---|
+| `support` | Parse a block template blob, build the hashing blob and block ID, validate addresses |
+| `support/serialization` | The block, miner transaction and `tx_extra` structures behind `support` |
+| `support/base58`, `support/crypto` | Monero base58, Keccak and the transaction tree hash |
+| `support/pool` | Protobuf and JSON messages shared between pool components |
+| `hashValidation` | `RXVerifier`, an HTTP client for randomx-service |
+| `daemon` | `monerod` JSON-RPC client |
+| `wallet` | `monero-wallet-rpc` JSON-RPC client |
+
+## Block templates
+
+```go
+block, err := support.ParseBlockFromTemplateBlob(templateHex) // untrusted input: errors, never panics
+err = block.MinerTxn.Extra.UpdateNonce(extraNonce)            // fill the reserved space
+hashingBlob, _ := support.GetBlockHashingBlob(block)          // what miners hash
+blockID, _ := support.GetBlockID(block)
+submitHex := hex.EncodeToString(block.GetBlob())              // what submit_block takes
+```
+
+A parsed template serializes back to the exact bytes it came from. Layouts the
+package cannot reproduce (more than one miner input, an unknown output type)
+are refused with `support.ErrUnsupportedBlock` rather than guessed at.
+
+`BlockHeader.Nonce` holds the four nonce bytes read big-endian, which is the
+byte-swap of the number Monero reports; see its doc comment before setting it
+from a number.
+
+## RandomX verification
+
+```go
+v := hashValidation.NewRXVerifier("http://127.0.0.1:39093")
+if err := v.CheckAlgorithm(ctx, hashValidation.AlgorithmRX0); err != nil { /* wrong daemon */ }
+hash, err := v.HashWithContext(ctx, hashingBlob, seed)
+```
+
+- An error never means "invalid share". `ErrInvalidBody`, `ErrPayloadTooLarge`
+  and `ErrBadHeader` mean the request was refused; everything else is an
+  infrastructure failure. `errors.As` to `*StatusError` gives the HTTP status.
+- randomx-service holds one seed. The verifier pushes the seed when it
+  changes, and again (once) if the daemon answers 403 or 422.
+- A verifier is bound to one daemon and a daemon runs one RandomX variant. To
+  validate rx/0 and rx/2 work side by side, run one daemon per variant and hold
+  one verifier for each.
+- `HashWithContext` returns the raw RandomX hash. `hashValidation.Commitment`
+  computes the RandomX commitment for chains that compare that against the
+  difficulty.
+
+## Daemon and wallet
+
+```go
+d := daemon.NewClient("http://127.0.0.1:18081/json_rpc")
+tmpl, err := d.GetBlockTemplate(ctx, address, 60)
+err = d.SubmitBlock(ctx, submitHex)
+
+w := wallet.NewClient("http://127.0.0.1:18083/json_rpc")
+receipt, err := w.SendXMR(ctx, transfer)
+```
+
+JSON-RPC errors come back as `*RPCError` (with the code), non-2xx responses as
+`*HTTPError`. The package-level functions (`daemon.GetBlockTemplate`,
+`wallet.SendXMR`, ...) do the same against the endpoint in the `MONERO_DAEMON`
+/ `MONERO_WALLET` environment variable.
+
+`SendXMR` moves money. If `errors.Is(err, wallet.ErrAmbiguousBroadcast)`, the
+transfer may have gone out: reconcile with `GetTransfers` (match destination
+and amount) before retrying.
+
+## Tests
+
+```
+go test -race ./...
+```
+
+Three tests talk to real services and skip when there is none to talk to:
+`MONERO_DAEMON`, `MONERO_WALLET`, and `RANDOMX_SERVICE_ADDR` (which runs the
+RandomX reference vectors for whichever variant the daemon reports; it reseeds
+the daemon, so do not aim it at production).
+
+`support/pool/main.pb.go` is generated:
+
+```
+cd support/pool && protoc -I. --go_out=. --go_opt=paths=source_relative main.proto
+```
