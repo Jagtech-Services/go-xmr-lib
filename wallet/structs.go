@@ -1,12 +1,5 @@
 package wallet
 
-type xmrWalletTransferShell struct {
-	Jsonrpc string            `json:"jsonrpc"`
-	Id      string            `json:"id"`
-	Method  string            `json:"method"`
-	Params  XMRWalletTransfer `json:"params"`
-}
-
 type XMRWalletTransfer struct {
 	Destinations []XMRPayment `json:"destinations"`
 	Priority     int          `json:"priority"`
@@ -18,9 +11,12 @@ type XMRWalletTransfer struct {
 	// SubaddrIndices restricts which subaddresses within the account may be used as
 	// transfer sources.
 	SubaddrIndices []int `json:"subaddr_indices,omitempty"`
-	// PaymentID tags this transfer request so it can be looked up later via
-	// GetTransfers/GetTransferByTxid to reconcile an ErrAmbiguousBroadcast outcome from
-	// SendXMR.
+	// PaymentID is a standalone payment ID.
+	//
+	// Deprecated: monero-wallet-rpc rejects every transfer that sets one
+	// ("Standalone payment IDs are obsolete"). Leave it nil and pay to an
+	// integrated address or subaddress instead. It cannot be used to
+	// reconcile an ErrAmbiguousBroadcast outcome; see SendXMR.
 	PaymentID *string `json:"payment_id,omitempty"`
 	// UnlockTime is the number of blocks before the monero can be spent (0/omitted = no
 	// additional unlock time beyond the default).
@@ -30,7 +26,7 @@ type XMRWalletTransfer struct {
 }
 
 type XMRPayment struct {
-	Amount  int64  `json:"amount"`
+	Amount  uint64 `json:"amount"`
 	Address string `json:"address"`
 }
 
@@ -42,8 +38,8 @@ type XMRTransferReceipt struct {
 	Id      string `json:"id"`
 	Jsonrpc string `json:"jsonrpc"`
 	Result  struct {
-		Amount        int64   `json:"amount"`
-		Fee           int64   `json:"fee"`
+		Amount        uint64  `json:"amount"`
+		Fee           uint64  `json:"fee"`
 		MultisigTxset *string `json:"multisig_txset"`
 		TxBlob        *string `json:"tx_blob"`
 		TxHash        string  `json:"tx_hash"`
@@ -64,7 +60,7 @@ type XMRSubaddrIndex struct {
 // get_transfer_by_txid/get_transfers (only populated for outgoing transactions, and only
 // if the wallet cache constructed the transaction itself).
 type XMRTransferDestination struct {
-	Amount  int64  `json:"amount"`
+	Amount  uint64 `json:"amount"`
 	Address string `json:"address"`
 }
 
@@ -72,12 +68,12 @@ type XMRTransferDestination struct {
 // get_transfer_by_txid and get_transfers methods.
 type XMRTransferInfo struct {
 	Address                         string                   `json:"address"`
-	Amount                          int64                    `json:"amount"`
-	Amounts                         []int64                  `json:"amounts"`
+	Amount                          uint64                   `json:"amount"`
+	Amounts                         []uint64                 `json:"amounts"`
 	Confirmations                   int64                    `json:"confirmations"`
 	Destinations                    []XMRTransferDestination `json:"destinations,omitempty"`
 	DoubleSpendSeen                 bool                     `json:"double_spend_seen"`
-	Fee                             int64                    `json:"fee"`
+	Fee                             uint64                   `json:"fee"`
 	Height                          int64                    `json:"height"`
 	Locked                          bool                     `json:"locked"`
 	Note                            string                   `json:"note"`
@@ -88,19 +84,12 @@ type XMRTransferInfo struct {
 	Timestamp                       int64                    `json:"timestamp"`
 	Txid                            string                   `json:"txid"`
 	Type                            string                   `json:"type"`
-	UnlockTime                      int64                    `json:"unlock_time"`
+	UnlockTime                      uint64                   `json:"unlock_time"`
 }
 
 type getTransferByTxidRequestParams struct {
 	Txid         string `json:"txid"`
 	AccountIndex *int   `json:"account_index,omitempty"`
-}
-
-type getTransferByTxidShell struct {
-	Jsonrpc string                         `json:"jsonrpc"`
-	Id      string                         `json:"id"`
-	Method  string                         `json:"method"`
-	Params  getTransferByTxidRequestParams `json:"params"`
 }
 
 // XMRGetTransferByTxidResponse is the decoded JSON-RPC response of get_transfer_by_txid.
@@ -131,13 +120,6 @@ type GetTransfersParams struct {
 	AccountIndex   *int  `json:"account_index,omitempty"`
 	SubaddrIndices []int `json:"subaddr_indices,omitempty"`
 	AllAccounts    *bool `json:"all_accounts,omitempty"`
-}
-
-type getTransfersShell struct {
-	Jsonrpc string             `json:"jsonrpc"`
-	Id      string             `json:"id"`
-	Method  string             `json:"method"`
-	Params  GetTransfersParams `json:"params"`
 }
 
 // XMRGetTransfersResponse is the decoded JSON-RPC response of get_transfers.
