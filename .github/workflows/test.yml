@@ -40,7 +40,7 @@ jobs:
       MONERO_SHA256: ba2928962c101b609434bf8c1b43ad59ebe96c5525977284ca599d8bf0f02d10
       # The Jagtech fork: seed slots and RandomX v2 (rx/2). Pinned by commit.
       RANDOMX_SERVICE_REPO: https://github.com/Jagtech-Services/randomx-service
-      RANDOMX_SERVICE_REF: 0bf0860efab3e5d9533e406fa125ac6b91a7b891
+      RANDOMX_SERVICE_REF: 056715af9f59a3b17071e055348c13deebd1bd8f
       # Fail rather than quietly test less if the service stops offering these.
       RANDOMX_REQUIRE_ALGORITHMS: rx/0,rx/2
       RANDOMX_SERVICE_ADDR: http://127.0.0.1:39093
