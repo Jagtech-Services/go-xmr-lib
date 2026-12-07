@@ -130,3 +130,84 @@ func TestConstructTXExtraEmptyInput(t *testing.T) {
 		t.Fatalf("expected MergeMiningTag to be initialized to an empty slice, got nil")
 	}
 }
+
+// Field lengths in tx_extra are varints. Reading them as one byte broke every
+// nonce or merge-mining tag of 128 bytes or more.
+func TestConstructTXExtraVarintLengths(t *testing.T) {
+	for _, n := range []int{0, 1, 127, 128, 200, 255, 300} {
+		nonce := bytes.Repeat([]byte{0x5a}, n)
+		in := append([]byte{0x01}, make([]byte, 32)...)
+		in = append(in, 0x02)
+		in = WriteUint(in, uint64(n))
+		in = append(in, nonce...)
+		extra, err := ConstructTXExtra(in)
+		if err != nil {
+			t.Fatalf("nonce of %d bytes: %v", n, err)
+		}
+		if !bytes.Equal(extra.Nonce, nonce) {
+			t.Fatalf("nonce of %d bytes parsed as %d bytes", n, len(extra.Nonce))
+		}
+		if !bytes.Equal(extra.Serialize(), in) {
+			t.Fatalf("nonce of %d bytes does not round-trip", n)
+		}
+	}
+}
+
+// Whatever order the fields arrive in, Serialize must give the bytes back.
+func TestTXExtraRoundTripPreservesLayout(t *testing.T) {
+	pub := append([]byte{0x01}, bytes.Repeat([]byte{7}, 32)...)
+	nonce := []byte{0x02, 0x03, 1, 2, 3}
+	mm := []byte{0x03, 0x02, 9, 9}
+	layouts := [][]byte{
+		pub,
+		append(bytes.Clone(pub), nonce...),
+		append(append(bytes.Clone(mm), pub...), nonce...),
+		append(append(bytes.Clone(pub), nonce...), mm...),
+		append(append(bytes.Clone(pub), nonce...), 0, 0, 0),
+		append(bytes.Clone(pub), 0x02, 0x00),
+		{},
+	}
+	for i, in := range layouts {
+		extra, err := ConstructTXExtra(in)
+		if err != nil {
+			t.Fatalf("layout %d: %v", i, err)
+		}
+		if got := extra.Serialize(); !bytes.Equal(got, in) {
+			t.Fatalf("layout %d: got %x, want %x", i, got, in)
+		}
+	}
+}
+
+func TestConstructTXExtraRejectsDuplicates(t *testing.T) {
+	pub := append([]byte{0x01}, make([]byte, 32)...)
+	if _, err := ConstructTXExtra(append(bytes.Clone(pub), pub...)); err != ErrDuplicateTxExtraTag {
+		t.Fatalf("err = %v, want ErrDuplicateTxExtraTag", err)
+	}
+}
+
+// A merge-mining tag added to a parsed template goes first, where it has
+// always been written.
+func TestMergeMiningTagAddedAfterParse(t *testing.T) {
+	in := append(append([]byte{0x01}, make([]byte, 32)...), 0x02, 0x01, 0xaa)
+	extra, err := ConstructTXExtra(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extra.MergeMiningTag = []byte{1, 2}
+	want := append([]byte{0x03, 0x02, 1, 2}, in...)
+	if got := extra.Serialize(); !bytes.Equal(got, want) {
+		t.Fatalf("got %x, want %x", got, want)
+	}
+}
+
+func TestHandBuiltTXExtra(t *testing.T) {
+	pad := []byte{0, 0}
+	extra := TxExtra{PubKey: bytes.Repeat([]byte{7}, 32), Nonce: []byte{1}, Padding: &pad}
+	want := append(append([]byte{0x01}, extra.PubKey...), 0x02, 0x01, 1, 0, 0)
+	if got := extra.Serialize(); !bytes.Equal(got, want) {
+		t.Fatalf("got %x, want %x", got, want)
+	}
+	if got := (&TxExtra{}).Serialize(); len(got) != 0 {
+		t.Fatalf("empty TxExtra serialized to %x", got)
+	}
+}
