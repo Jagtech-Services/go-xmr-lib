@@ -344,22 +344,25 @@ func TestResponseBodyClosedOnEveryPath(t *testing.T) {
 			call: func(v *RXVerifier) error {
 				seed := []byte("close-seed")
 				v.SetCurrentSeed(seed)
-				if _, err := v.Hash([]byte("input"), seed); !errors.Is(err, invalidBody) {
-					return fmt.Errorf("Hash error = %v, want invalidBody", err)
+				if _, err := v.Hash([]byte("input"), seed); !errors.Is(err, ErrInvalidBody) {
+					return fmt.Errorf("Hash error = %v, want ErrInvalidBody", err)
 				}
 				return nil
 			},
 		},
 		{
-			name:         "Hash/422",
-			status:       http.StatusUnprocessableEntity,
-			body:         "seed mismatch",
-			wantRequests: 1,
+			name:   "Hash/422",
+			status: http.StatusUnprocessableEntity,
+			body:   "seed mismatch",
+			// A 422 means the cache is stale, so the seed is pushed again.
+			// This stub answers /seed with 422 too, which ends the attempt:
+			// POST /hash then POST /seed, both bodies closed.
+			wantRequests: 2,
 			call: func(v *RXVerifier) error {
 				seed := []byte("close-seed")
 				v.SetCurrentSeed(seed)
-				if _, err := v.Hash([]byte("input"), seed); !errors.Is(err, badSeed) {
-					return fmt.Errorf("Hash error = %v, want badSeed", err)
+				if _, err := v.Hash([]byte("input"), seed); !errors.Is(err, ErrInvalidResponse) {
+					return fmt.Errorf("Hash error = %v, want ErrInvalidResponse", err)
 				}
 				return nil
 			},
@@ -405,8 +408,8 @@ func TestResponseBodyClosedOnEveryPath(t *testing.T) {
 			body:         "bad request",
 			wantRequests: 1,
 			call: func(v *RXVerifier) error {
-				if err := v.NewSeed([]byte("fresh-seed")); !errors.Is(err, invalidBody) {
-					return fmt.Errorf("NewSeed error = %v, want invalidBody", err)
+				if err := v.NewSeed([]byte("fresh-seed")); !errors.Is(err, ErrInvalidBody) {
+					return fmt.Errorf("NewSeed error = %v, want ErrInvalidBody", err)
 				}
 				return nil
 			},
@@ -417,8 +420,8 @@ func TestResponseBodyClosedOnEveryPath(t *testing.T) {
 			body:         "boom",
 			wantRequests: 1,
 			call: func(v *RXVerifier) error {
-				if err := v.NewSeed([]byte("fresh-seed")); !errors.Is(err, invalidResponse) {
-					return fmt.Errorf("NewSeed error = %v, want invalidResponse", err)
+				if err := v.NewSeed([]byte("fresh-seed")); !errors.Is(err, ErrInvalidResponse) {
+					return fmt.Errorf("NewSeed error = %v, want ErrInvalidResponse", err)
 				}
 				return nil
 			},
@@ -480,7 +483,7 @@ func TestResponseBodyClosedOnEveryPath(t *testing.T) {
 
 // newUninitializedDaemon returns a server that behaves exactly like a FRESH
 // randomx-service process that has never received a successful POST /seed
-// since ITS OWN startup: every /hash call 403s (notInitialized) until /seed
+// since ITS OWN startup: every /hash call 403s (ErrNotInitialized) until /seed
 // is POSTed, at which point it flips to answering /hash normally. This
 // mirrors randomx-service's real src/service.cpp gating
 // (`!data_->initialized_` -> 403 on /hash and /batch).
@@ -524,7 +527,7 @@ func newUninitializedDaemon(t *testing.T) (*httptest.Server, *int64) {
 // hashed against (SetCurrentSeed below, mirroring a verifier that has been
 // running since before the daemon restart), so the old code took the
 // "seed already matches, skip reseed" path straight into a 403 and returned
-// notInitialized as an error -- a real validation failure for every genuine
+// ErrNotInitialized as an error -- a real validation failure for every genuine
 // share, forever, with no self-recovery.
 //
 // After the fix: a 403 from /hash is treated as "the remote daemon lost its
@@ -674,7 +677,7 @@ func TestSeedStateUnderConcurrentWriters(t *testing.T) {
 			seed := []byte(fmt.Sprintf("seed-%02d", w))
 			for i := 0; i < 500; i++ {
 				v.SetCurrentSeed(seed)
-				_ = v.seedMatches(seed)
+				_, _ = v.seedState(seed)
 				_ = v.CurrentSeed()
 			}
 		}(w)
