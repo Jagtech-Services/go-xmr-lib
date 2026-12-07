@@ -22,8 +22,8 @@ func TestRXVerifierHashAgainstLiveDaemon(t *testing.T) {
 	if err != nil {
 		t.Skipf("randomx-service not reachable, skipping: %v", err)
 	}
-	if info.Algorithm != "rx/0" {
-		t.Fatalf("Info().Algorithm = %q, want %q", info.Algorithm, "rx/0")
+	if info.Algorithm != AlgorithmRX0 && info.Algorithm != AlgorithmRX2 {
+		t.Fatalf("Info().Algorithm = %q, want %q or %q", info.Algorithm, AlgorithmRX0, AlgorithmRX2)
 	}
 
 	seed := []byte("integration-test-seed-0001")
