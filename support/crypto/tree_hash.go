@@ -2,10 +2,14 @@ package crypto
 
 import "golang.org/x/crypto/sha3"
 
+// TreeHash returns the Merkle root Monero's tree_hash computes over hs. An
+// empty list has no root; TreeHash returns the zero hash for it.
 func TreeHash(hs [][32]byte) [32]byte {
 	hash := [32]byte{}
 	count := uint64(len(hs))
-	if len(hs) == 1 {
+	if len(hs) == 0 {
+		return hash
+	} else if len(hs) == 1 {
 		return hs[0]
 	} else if len(hs) == 2 {
 		h := sha3.NewLegacyKeccak256() // Hash Object

@@ -3,6 +3,8 @@ package support
 import (
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"github.com/Jagtech-Services/go-xmr-lib/support/crypto"
 	"github.com/Jagtech-Services/go-xmr-lib/support/serialization"
 )
@@ -12,146 +14,212 @@ import (
 // 1.1 parse_and_validate_block_from_blob -> Created a Block struct from a blob of data provided by the Get Block Template RPC call, that is then modified to suit usages
 // 1.2 get_block_hashing_blob -> Converts the blob into a block hashing blob
 
+// ErrBlobTruncated is returned (wrapped) when a block blob ends before the
+// structure it describes does.
+var ErrBlobTruncated = errors.New("block blob is truncated")
+
+// ErrUnsupportedBlock is returned (wrapped) when a block blob is well formed
+// as far as it can be read but uses a layout this package cannot round-trip:
+// a miner transaction that is not a single coinbase input, an output type
+// other than txout_to_key / txout_to_tagged_key, a non-zero RingCT type, or
+// bytes left over after the transaction hashes. Refusing these is deliberate:
+// guessing at them produces a block the daemon rejects.
+var ErrUnsupportedBlock = errors.New("block blob uses an unsupported layout")
+
+// Output-type tags of the miner transaction outputs this package understands.
+const (
+	txOutToKey       = 0x02
+	txOutToTaggedKey = 0x03
+)
+
+// blobReader is a bounds-checked cursor over a block blob.
+type blobReader struct{ b []byte }
+
+func (r *blobReader) varint(what string) (uint64, error) {
+	val, rest, err := serialization.ReadUint(r.b)
+	if err != nil {
+		return 0, fmt.Errorf("%w: reading %s: %v", ErrBlobTruncated, what, err)
+	}
+	r.b = rest
+	return val, nil
+}
+
+func (r *blobReader) take(n uint64, what string) ([]byte, error) {
+	if n > uint64(len(r.b)) {
+		return nil, fmt.Errorf("%w: reading %s: need %d bytes, have %d", ErrBlobTruncated, what, n, len(r.b))
+	}
+	out := r.b[:n]
+	r.b = r.b[n:]
+	return out, nil
+}
+
+func (r *blobReader) byte(what string) (byte, error) {
+	b, err := r.take(1, what)
+	if err != nil {
+		return 0, err
+	}
+	return b[0], nil
+}
+
 /*
 ParseBlockFromTemplateBlob
 
-Given a block template from the daemon, this will parse it into a usable Block object for handling data properly in go structs
+Given a block template from the daemon, this will parse it into a usable Block object for handling data properly in go structs.
+
+The blob is untrusted input: every read is bounds checked and a malformed or
+truncated blob returns an error wrapping ErrBlobTruncated, never a panic. A
+blob whose layout this package cannot reproduce byte for byte returns an error
+wrapping ErrUnsupportedBlock.
 */
 func ParseBlockFromTemplateBlob(blob string) (serialization.Block, error) {
 	var b serialization.Block
-	blobInBytes, err := hex.DecodeString(blob)
+	raw, err := hex.DecodeString(blob)
 	if err != nil {
 		return b, err
 	}
-	// Get the Major Version, uint8
-	val, blobInBytes, err := serialization.ReadUint(blobInBytes)
+	r := &blobReader{b: raw}
+
+	// Block header: major and minor version (uint8 as varints), timestamp,
+	// previous block ID, nonce.
+	val, err := r.varint("major version")
 	if err != nil {
 		return b, err
+	}
+	if val > 0xff {
+		return b, fmt.Errorf("%w: major version %d does not fit in a byte", ErrUnsupportedBlock, val)
 	}
 	b.MajorVersion = uint8(val)
 
-	// Get the Minor Version, uint8
-	val, blobInBytes, err = serialization.ReadUint(blobInBytes)
-	if err != nil {
+	if val, err = r.varint("minor version"); err != nil {
 		return b, err
+	}
+	if val > 0xff {
+		return b, fmt.Errorf("%w: minor version %d does not fit in a byte", ErrUnsupportedBlock, val)
 	}
 	b.MinorVersion = uint8(val)
 
-	// Get the Timestamp, uint64
-	val, blobInBytes, err = serialization.ReadUint(blobInBytes)
+	if b.Timestamp, err = r.varint("timestamp"); err != nil {
+		return b, err
+	}
+
+	prev, err := r.take(32, "previous block ID")
 	if err != nil {
 		return b, err
 	}
-	b.Timestamp = val
+	copy(b.PreviousID[:], prev)
 
-	// Get the previous hash, which is an array of 32 bytes in uint8 form, stored as 32 bytes in the array
-	bytesCopied := copy(b.PreviousID[:], blobInBytes[0:32])
-	blobInBytes = blobInBytes[bytesCopied:]
+	nonce, err := r.take(4, "nonce")
+	if err != nil {
+		return b, err
+	}
+	// See serialization.BlockHeader.Nonce for why this is big-endian.
+	b.Nonce = binary.BigEndian.Uint32(nonce)
 
-	// Get the nonce, uint32, but is stored as a block of 4 bytes...  Jackassery.
-	b.Nonce = binary.BigEndian.Uint32(blobInBytes[0:4])
-	blobInBytes = blobInBytes[4:]
-
-	// Start Transaction Processing (Miner Transaction)
+	// Miner transaction prefix.
 	var t serialization.Transaction
+	if t.Version, err = r.varint("miner tx version"); err != nil {
+		return b, err
+	}
+	if t.UnlockTime, err = r.varint("miner tx unlock time"); err != nil {
+		return b, err
+	}
 
-	// Get Version, uint64
-	val, blobInBytes, err = serialization.ReadUint(blobInBytes)
+	// Inputs: a miner transaction has exactly one, of the coinbase type.
+	if val, err = r.varint("miner tx input count"); err != nil {
+		return b, err
+	}
+	if val != 1 {
+		return b, fmt.Errorf("%w: miner tx has %d inputs, want 1", ErrUnsupportedBlock, val)
+	}
+	inType, err := r.byte("miner tx input type")
 	if err != nil {
 		return b, err
 	}
-	t.Version = val
-
-	// Get UnlockTime, uint64 -- Could be a timestamp OR a block ID
-	val, blobInBytes, err = serialization.ReadUint(blobInBytes)
-	if err != nil {
-		return b, err
+	if inType != 0xff {
+		return b, fmt.Errorf("%w: miner tx input type 0x%02x, want 0xff", ErrUnsupportedBlock, inType)
 	}
-	t.UnlockTime = val
-
-	// Start processing the t.vin fields
-	// These are the Variant In fields.
-
-	// Move forwards by 1 as the array is one object in length
-	blobInBytes = blobInBytes[1:]
-
-	// Move forwards by 1 as the key type for the array is going to be the TransactionInGenesis type
-	blobInBytes = blobInBytes[1:]
-
-	// Load the resulting blob data into the correct portion of Transaction/TransactionsIn
-	var tig serialization.TransactionInGenesis
 	var ti serialization.TransactionIn
-
-	// Get the genesis height
-	val, blobInBytes, err = serialization.ReadUint(blobInBytes)
-	if err != nil {
+	if ti.Genesis.Height, err = r.varint("miner tx height"); err != nil {
 		return b, err
 	}
-	tig.Height = val
-	tig.Used = true
-	ti.Genesis = tig
-
+	ti.Genesis.Used = true
 	t.TransactionsIn = append(t.TransactionsIn, ti)
 
-	// Move forwards by 1 as the array is one object in length
-	blobInBytes = blobInBytes[1:]
-
-	// Load the resulting blob data into the correct portion of Transaction/TransactionsOut
-	var to serialization.TransactionOut
-
-	val, blobInBytes, err = serialization.ReadUint(blobInBytes)
+	// Outputs.
+	outCount, err := r.varint("miner tx output count")
 	if err != nil {
 		return b, err
 	}
-	to.Amount = val
-
-	// Write a new TransactionOutToKey
-	var totk serialization.TransactionOutToKey
-	bytesCopied = copy(totk.Version[:], blobInBytes[0:1])
-	blobInBytes = blobInBytes[bytesCopied:]
-	bytesCopied = copy(totk.PublicKey[:], blobInBytes[0:32])
-	blobInBytes = blobInBytes[bytesCopied:]
-	if totk.Version[0] >= 3 {
-		bytesCopied = copy(totk.TaggedKey[:], blobInBytes[0:1])
-		blobInBytes = blobInBytes[bytesCopied:]
+	// Every output is at least 34 bytes, which bounds the count by what is
+	// left and keeps a hostile count from driving a huge allocation.
+	if outCount > uint64(len(r.b))/34 {
+		return b, fmt.Errorf("%w: miner tx claims %d outputs", ErrBlobTruncated, outCount)
 	}
-	totk.Used = true
-	to.Key = totk
+	for ; outCount > 0; outCount-- {
+		var to serialization.TransactionOut
+		if to.Amount, err = r.varint("miner tx output amount"); err != nil {
+			return b, err
+		}
+		outType, err := r.byte("miner tx output type")
+		if err != nil {
+			return b, err
+		}
+		if outType != txOutToKey && outType != txOutToTaggedKey {
+			return b, fmt.Errorf("%w: miner tx output type 0x%02x", ErrUnsupportedBlock, outType)
+		}
+		to.Key.Version[0] = outType
+		key, err := r.take(32, "miner tx output key")
+		if err != nil {
+			return b, err
+		}
+		copy(to.Key.PublicKey[:], key)
+		if outType == txOutToTaggedKey {
+			if to.Key.TaggedKey[0], err = r.byte("miner tx output view tag"); err != nil {
+				return b, err
+			}
+		}
+		to.Key.Used = true
+		t.TransactionsOut = append(t.TransactionsOut, to)
+	}
 
-	t.TransactionsOut = append(t.TransactionsOut, to)
-
-	// Get the number of bytes to read into "extra"
-	val, blobInBytes, err = serialization.ReadUint(blobInBytes)
+	// tx_extra.
+	if val, err = r.varint("tx_extra length"); err != nil {
+		return b, err
+	}
+	extra, err := r.take(val, "tx_extra")
 	if err != nil {
 		return b, err
 	}
+	if t.Extra, err = serialization.ConstructTXExtra(extra); err != nil {
+		return b, err
+	}
 
-	// With val set to the # of bytes to read, slice and go
-	// TX Extra is now a decodable struct.  Add it
-	t.Extra, err = serialization.ConstructTXExtra(blobInBytes[0:val])
+	// RingCT type, which is 0 (null) for a miner transaction.
+	rctType, err := r.byte("miner tx RingCT type")
 	if err != nil {
 		return b, err
 	}
-	blobInBytes = blobInBytes[val:]
-
-	// RingCT Type is 0.  Advance one byte
-	blobInBytes = blobInBytes[1:]
-
-	// Miner Transaction Complete!  Load to the main storage.  AYE AYE CAPTAIN!
+	if rctType != 0 {
+		return b, fmt.Errorf("%w: miner tx RingCT type %d, want 0", ErrUnsupportedBlock, rctType)
+	}
 	b.MinerTxn = t
 
-	// Get the number of hashes in the tx_hashes field
-	val, blobInBytes, err = serialization.ReadUint(blobInBytes)
-	if err != nil {
+	// Transaction hashes.
+	if val, err = r.varint("transaction hash count"); err != nil {
 		return b, err
 	}
-
-	// Attempt to get <val> hashes and append to the main store
-	for ; val > 0; val-- {
-		var iSlice [32]byte
-		bytesCopied = copy(iSlice[:], blobInBytes[0:32])
-		b.TxnHashes = append(b.TxnHashes, iSlice)
-		blobInBytes = blobInBytes[bytesCopied:]
+	if val > uint64(len(r.b))/32 {
+		return b, fmt.Errorf("%w: block claims %d transaction hashes, have room for %d", ErrBlobTruncated, val, len(r.b)/32)
+	}
+	if val > 0 {
+		b.TxnHashes = make([][32]byte, val)
+		for i := range b.TxnHashes {
+			copy(b.TxnHashes[i][:], r.b[:32])
+			r.b = r.b[32:]
+		}
+	}
+	if len(r.b) != 0 {
+		return b, fmt.Errorf("%w: %d bytes left over after the transaction hashes", ErrUnsupportedBlock, len(r.b))
 	}
 
 	return b, nil
