@@ -50,7 +50,7 @@ trap cleanup EXIT
 # Cache-only on purpose: the default full-memory mode builds a 2 GiB dataset
 # for every seed, which takes longer than the library's request timeout on a
 # small machine and tests nothing extra about this library.
-"$RANDOMX_SERVICE_BIN" -port "$RANDOMX_PORT" -threads 2 -flags "$RANDOMX_FLAGS" &
+"$RANDOMX_SERVICE_BIN" -host 127.0.0.1 -port "$RANDOMX_PORT" -threads 2 -flags "$RANDOMX_FLAGS" &
 
 # Stop everything as soon as any one of them exits.
 wait -n
