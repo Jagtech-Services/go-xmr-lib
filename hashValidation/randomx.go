@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -112,6 +113,17 @@ type RXVerifier struct {
 	// Hash calls on that path.
 	seedMu      sync.RWMutex
 	currentSeed []byte
+	// seedGen counts successful POST /seed calls made by this verifier. It is
+	// guarded by seedMu and lets a goroutine that queued up behind another
+	// goroutine's reseed tell that the reseed it wanted has already happened.
+	seedGen uint64
+
+	// reseedLock serializes POST /seed. randomx-service's /seed is exclusive
+	// on the daemon side (it pauses every hash until the cache is rebuilt),
+	// so letting N workers each fire their own identical reseed only stalls
+	// validation N times over. It is a 1-slot channel rather than a mutex so
+	// a waiter can still give up when its context is done.
+	reseedLock chan struct{}
 }
 
 // NewRXVerifier returns a RXVerifier instance, which is used to wrap a connection to the RandomX verificaton daemon.
@@ -168,83 +180,83 @@ func NewRXVerifierWithTransport(server string, timeout time.Duration, transport 
 			// throttled concurrent validation to connection-churn speed.
 			Transport: transport,
 		},
-		uri: server,
+		uri:        strings.TrimRight(server, "/"),
+		reseedLock: make(chan struct{}, 1),
 	}
 }
 
+// HashSize is the length in bytes of a RandomX hash.
+const HashSize = 32
+
+// maxHashBody bounds how much of a /hash response is read. A well-formed body
+// is 64 hex characters; anything larger is not a hash.
+const maxHashBody = 256
+
+// maxInfoBody bounds how much of an /info response is read.
+const maxInfoBody = 64 << 10
+
 // Hash performs an actual round of hashing against a given input, for RandomX, this sends it off to the verifier.
 //
-// It is a thin wrapper around HashWithContext using context.Background(); the
-// call is still bounded by the verifier's http.Client timeout. Prefer
-// HashWithContext when the caller has a deadline of its own to enforce.
+// Deprecated: use HashWithContext. Hash uses context.Background(), so the
+// call is bounded only by the verifier's http.Client timeout.
 func (s *RXVerifier) Hash(input []byte, seed []byte) ([]byte, error) {
 	return s.HashWithContext(context.Background(), input, seed)
 }
 
-// HashWithContext performs a round of hashing against the given input, sending
-// it to the verification daemon, and aborts the request as soon as ctx is done.
+// HashWithContext sends input to the verification daemon and returns the raw
+// 32 byte RandomX hash, aborting the request as soon as ctx is done.
+//
+// What is returned is the RAW RandomX hash for whichever variant the daemon
+// behind this verifier runs (see CheckAlgorithm). It is not a PoW commitment:
+// where the chain compares a commitment against the difficulty, pass the
+// result through Commitment.
+//
+// A non-nil error never means "the share is invalid". ErrInvalidBody,
+// ErrPayloadTooLarge and ErrBadHeader mean the request itself was rejected and
+// will be rejected again; every other error is an infrastructure failure. The
+// returned hash is non-nil and exactly HashSize bytes whenever err is nil.
+//
+// The daemon holds one global seed. If it turns out not to hold the seed this
+// call needs (it restarted and answers 403, or something else reseeded it and
+// it answers 422) the seed is pushed again and the hash retried exactly once.
+// Hashing against two different seeds through one daemon therefore works but
+// reseeds on every switch; run one daemon per seed if both are needed at once.
 func (s *RXVerifier) HashWithContext(ctx context.Context, input []byte, seed []byte) ([]byte, error) {
-	// Note: this is deliberately a check-then-reseed, not a reseed held under
-	// the write lock for the duration of the HTTP call. The daemon has a
-	// single global seed, so two goroutines racing to install *different*
-	// seeds can never both be satisfied no matter what this struct locks;
-	// the daemon answers that case itself with a 422 (badSeed) because the
-	// per-request RandomX-Seed header is validated server side. Holding the
-	// write lock across the network call would only convert that into every
-	// Hash call blocking behind an unrelated reseed.
-	if !s.seedMatches(seed) {
-		if err := s.NewSeedWithContext(ctx, seed); err != nil {
+	if len(seed) == 0 {
+		return nil, ErrEmptySeed
+	}
+	gen, matches := s.seedState(seed)
+	if !matches {
+		if err := s.reseed(ctx, seed, gen, false); err != nil {
 			return nil, err
 		}
+		gen, _ = s.seedState(seed)
 	}
-	hash, statusErr := s.doHash(ctx, input, seed)
+	hash, err := s.doHash(ctx, input, seed)
 
 	// PRODUCTION INCIDENT (2026-10-11, jagtech sxmr/Tari leaf fleet): the
-	// check above only catches a seed CHANGE from this verifier's own
-	// point of view. If randomx-service itself restarts independently of
-	// this process (the common operational pattern -- randomx-service is a
-	// separate daemon from leaf-direct/leaf-solo), the daemon comes back up
-	// with data_->initialized_ == false and answers every /hash with 403
-	// (notInitialized) until it receives its OWN first POST /seed since
-	// ITS restart -- but this verifier's currentSeed cache still (correctly,
-	// from its own perspective) remembers the seed as already pushed, so
-	// seedMatches(seed) above returns true and the reseed is skipped. There
-	// is no "connection established"/"reconnect" event to hook for an HTTP
-	// client against a daemon that can restart silently underneath it, so a
-	// 403 from /hash IS the only real, unambiguous signal that the remote
-	// side lost its seed state. Treat it as exactly that: force an
-	// unconditional reseed (bypassing the cache comparison, since the cache
-	// is precisely what's stale here) and retry the hash exactly once. This
-	// self-heals a randomx-service restart without requiring leaf-direct
-	// itself to also restart or the on-chain seed to coincidentally change
-	// -- confirmed production bug: restarting ONLY randomx-service left a
-	// leaf permanently returning 403 with zero shares accepted for 20+
-	// minutes until an operator also restarted leaf-direct.
-	if errors.Is(statusErr, notInitialized) {
-		if err := s.forceReseedWithContext(ctx, seed); err != nil {
-			return nil, err
+	// check above only catches a seed CHANGE from this verifier's own point of
+	// view. If randomx-service restarts underneath this process it answers
+	// every /hash with 403 until it is seeded again, and if anything else
+	// reseeds it, it answers 422 -- while this verifier's cache still says the
+	// seed was pushed. There is no reconnect event to hook for an HTTP client,
+	// so those two statuses are the only signal that the cache is stale. Push
+	// the seed unconditionally and retry once. Deterministic request errors
+	// (400/413/415) are never retried.
+	if errors.Is(err, ErrNotInitialized) || errors.Is(err, ErrBadSeed) {
+		if rerr := s.reseed(ctx, seed, gen, true); rerr != nil {
+			return nil, rerr
 		}
 		return s.doHash(ctx, input, seed)
 	}
-	return hash, statusErr
+	return hash, err
 }
 
 // doHash issues the actual POST /hash request and decodes the response. It
 // assumes the caller has already ensured (or deliberately skipped ensuring)
 // that the daemon has the right seed loaded.
-//
-// Split out of HashWithContext so the 403/notInitialized retry path above can
-// issue the real HTTP round trip twice (once before, once after a forced
-// reseed) without duplicating the request-building/response-decoding logic.
 func (s *RXVerifier) doHash(ctx context.Context, input []byte, seed []byte) ([]byte, error) {
-	// Bug fix: this previously called http.NewRequest(url, method, body) --
-	// backwards (NewRequest's real signature is (method, url, body)) -- and
-	// pointed at /seed instead of /hash, meaning every real call here would
-	// either fail to build the request or silently reseed instead of
-	// hashing. Confirmed against the real randomx-service HTTP API
-	// (POST /hash, see doc/API.md): this now issues the hash request
-	// correctly.
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%v/hash", s.uri), bytes.NewReader(input))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.uri+"/hash", bytes.NewReader(input))
 	if err != nil {
 		return nil, err
 	}
@@ -256,31 +268,35 @@ func (s *RXVerifier) doHash(ctx context.Context, input []byte, seed []byte) ([]b
 	}
 	defer drainAndClose(resp)
 	switch resp.StatusCode {
-	case 200:
-		if b, err := io.ReadAll(resp.Body); err != nil {
+	case http.StatusOK:
+		b, err := io.ReadAll(io.LimitReader(resp.Body, maxHashBody))
+		if err != nil {
 			return nil, err
-		} else {
-			return hex.DecodeString(string(b))
 		}
-	case 400:
-		return nil, invalidBody
-	case 403:
-		return nil, notInitialized
-	case 413:
-		return nil, payloadSize
-	case 415:
-		return nil, badHeader
-	case 422:
-		return nil, badSeed
+		hash, err := hex.DecodeString(string(bytes.TrimSpace(b)))
+		if err != nil || len(hash) != HashSize {
+			return nil, fmt.Errorf("%w: /hash returned a body that is not a %d byte hex hash", ErrInvalidResponse, HashSize)
+		}
+		return hash, nil
+	case http.StatusBadRequest:
+		return nil, statusError("hash", resp.StatusCode, ErrInvalidBody)
+	case http.StatusForbidden:
+		return nil, statusError("hash", resp.StatusCode, ErrNotInitialized)
+	case http.StatusRequestEntityTooLarge:
+		return nil, statusError("hash", resp.StatusCode, ErrPayloadTooLarge)
+	case http.StatusUnsupportedMediaType:
+		return nil, statusError("hash", resp.StatusCode, ErrBadHeader)
+	case http.StatusUnprocessableEntity:
+		return nil, statusError("hash", resp.StatusCode, ErrBadSeed)
 	default:
-		return nil, nil
+		return nil, statusError("hash", resp.StatusCode, ErrInvalidResponse)
 	}
 }
 
 // NewSeed sets the seed value into the remote daemon and updates the local seed directly.
 //
-// It is a thin wrapper around NewSeedWithContext using context.Background();
-// the call is still bounded by the verifier's http.Client timeout.
+// Deprecated: use NewSeedWithContext. NewSeed uses context.Background(), so
+// the call is bounded only by the verifier's http.Client timeout.
 func (s *RXVerifier) NewSeed(input []byte) error {
 	return s.NewSeedWithContext(context.Background(), input)
 }
@@ -289,41 +305,58 @@ func (s *RXVerifier) NewSeed(input []byte) error {
 // local seed directly, aborting the request as soon as ctx is done.
 //
 // This is a no-op (returns nil without touching the wire) when input already
-// equals this verifier's cached currentSeed. That cache-short-circuit is
-// exactly the steady-state optimization this type exists for (don't re-POST
-// the same seed on every job fetch) -- but it is also exactly what goes wrong
-// if the REMOTE daemon's own seed state was reset independently (see
-// forceReseedWithContext / the 403 retry in HashWithContext for the path that
-// handles that case instead).
+// equals this verifier's cached seed: that is the steady-state optimization
+// this type exists for (don't re-POST the same seed on every job fetch). Use
+// ForceSeedWithContext to push regardless of the cache.
 func (s *RXVerifier) NewSeedWithContext(ctx context.Context, input []byte) error {
-	if s.seedMatches(input) {
+	if len(input) == 0 {
+		return ErrEmptySeed
+	}
+	gen, matches := s.seedState(input)
+	if matches {
 		return nil
 	}
-	return s.postSeedWithContext(ctx, input)
+	return s.reseed(ctx, input, gen, false)
 }
 
-// forceReseedWithContext POSTs input to /seed UNCONDITIONALLY, bypassing the
-// seedMatches cache check that NewSeedWithContext applies.
+// ForceSeedWithContext POSTs input to /seed even when this verifier's cache
+// says the daemon already holds it. Use it when the caller knows the daemon's
+// state was reset out from under the cache; HashWithContext already does this
+// by itself on a 403 or 422.
+func (s *RXVerifier) ForceSeedWithContext(ctx context.Context, input []byte) error {
+	if len(input) == 0 {
+		return ErrEmptySeed
+	}
+	gen, _ := s.seedState(input)
+	return s.reseed(ctx, input, gen, true)
+}
+
+// reseed pushes seed to the daemon, one caller at a time.
 //
-// This exists specifically for the HashWithContext 403/notInitialized retry
-// path: in that situation this verifier's cache says the seed already
-// matches (that's precisely why the normal, cache-checked reseed in
-// HashWithContext was skipped), so a cache-respecting reseed would be a
-// no-op and could never actually fix anything. Also used as the one
-// unconditional push a caller may want to issue right after constructing a
-// verifier or re-establishing contact with randomx-service, before the
-// steady-state change-detection path in NewSeedWithContext/HashWithContext
-// takes over.
-func (s *RXVerifier) forceReseedWithContext(ctx context.Context, input []byte) error {
-	return s.postSeedWithContext(ctx, input)
+// observedGen is the seedGen the caller saw when it decided a reseed was
+// needed. Once the caller holds the lock, a cache that matches seed means
+// another goroutine got there first, and the push is skipped -- unless force
+// is set and nothing has been pushed since observedGen, which is the case
+// where the cache is what is stale.
+func (s *RXVerifier) reseed(ctx context.Context, seed []byte, observedGen uint64, force bool) error {
+	select {
+	case s.reseedLock <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-s.reseedLock }()
+
+	gen, matches := s.seedState(seed)
+	if matches && (!force || gen != observedGen) {
+		return nil
+	}
+	return s.postSeedWithContext(ctx, seed)
 }
 
 // postSeedWithContext issues the actual POST /seed request and, on success,
-// updates currentSeed. Shared by NewSeedWithContext (cache-checked) and
-// forceReseedWithContext (unconditional) so the real HTTP/response-decoding
-// logic lives in exactly one place.
+// updates the cached seed. Callers must hold reseedLock.
 func (s *RXVerifier) postSeedWithContext(ctx context.Context, input []byte) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%v/seed", s.uri), bytes.NewReader(input))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.uri+"/seed", bytes.NewReader(input))
 	if err != nil {
 		return err
 	}
@@ -334,24 +367,27 @@ func (s *RXVerifier) postSeedWithContext(ctx context.Context, input []byte) erro
 	}
 	defer drainAndClose(resp)
 	switch resp.StatusCode {
-	case 204:
-		s.SetCurrentSeed(input)
+	case http.StatusNoContent:
+		s.seedMu.Lock()
+		s.currentSeed = bytes.Clone(input)
+		s.seedGen++
+		s.seedMu.Unlock()
 		return nil
-	case 400:
-		return invalidBody
-	case 413:
-		return invalidBody
-	case 415:
-		return badHeader
+	case http.StatusBadRequest:
+		return statusError("seed", resp.StatusCode, ErrInvalidBody)
+	case http.StatusRequestEntityTooLarge:
+		return statusError("seed", resp.StatusCode, ErrPayloadTooLarge)
+	case http.StatusUnsupportedMediaType:
+		return statusError("seed", resp.StatusCode, ErrBadHeader)
 	default:
-		return invalidResponse
+		return statusError("seed", resp.StatusCode, ErrInvalidResponse)
 	}
 }
 
 // Info returns the information available from the /info endpoint in the daemon.
 //
-// It is a thin wrapper around InfoWithContext using context.Background(); the
-// call is still bounded by the verifier's http.Client timeout.
+// Deprecated: use InfoWithContext. Info uses context.Background(), so the
+// call is bounded only by the verifier's http.Client timeout.
 func (s *RXVerifier) Info() (*ValidatorInfo, error) {
 	return s.InfoWithContext(context.Background())
 }
@@ -359,7 +395,7 @@ func (s *RXVerifier) Info() (*ValidatorInfo, error) {
 // InfoWithContext returns the information available from the /info endpoint in
 // the daemon, aborting the request as soon as ctx is done.
 func (s *RXVerifier) InfoWithContext(ctx context.Context) (*ValidatorInfo, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%v/info", s.uri), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.uri+"/info", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -368,23 +404,48 @@ func (s *RXVerifier) InfoWithContext(ctx context.Context) (*ValidatorInfo, error
 		return nil, err
 	}
 	defer drainAndClose(resp)
-	if b, err := io.ReadAll(resp.Body); err != nil {
-		return nil, err
-	} else {
-		retVal := &ValidatorInfo{}
-		if err = json.Unmarshal(b, retVal); err != nil {
-			return nil, err
-		}
-		return retVal, nil
+	if resp.StatusCode != http.StatusOK {
+		return nil, statusError("info", resp.StatusCode, ErrInvalidResponse)
 	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxInfoBody))
+	if err != nil {
+		return nil, err
+	}
+	retVal := &ValidatorInfo{}
+	if err = json.Unmarshal(b, retVal); err != nil {
+		return nil, fmt.Errorf("%w: /info body is not valid JSON: %v", ErrInvalidResponse, err)
+	}
+	return retVal, nil
+}
+
+// CheckAlgorithm asks the daemon which RandomX variant it runs and returns an
+// error wrapping ErrAlgorithmMismatch unless it is want (AlgorithmRX0 or
+// AlgorithmRX2).
+//
+// A verifier is bound to one daemon and a daemon runs one variant, so a caller
+// that has to validate both rx/0 and rx/2 work across a fork holds one
+// verifier per variant and routes each share by its job's variant. Call this
+// once at startup for each so a verifier pointed at the wrong daemon fails
+// loudly instead of rejecting every share.
+func (s *RXVerifier) CheckAlgorithm(ctx context.Context, want string) error {
+	info, err := s.InfoWithContext(ctx)
+	if err != nil {
+		return err
+	}
+	if info.Algorithm != want {
+		return fmt.Errorf("%w: %s runs %q, want %q", ErrAlgorithmMismatch, s.uri, info.Algorithm, want)
+	}
+	return nil
 }
 
 // SetCurrentSeed is used to overwrite the current seed in an RXVerifier setup, this is largely for multithreaded
-// implementations where multiple clients need to synchronize their seed across instances together
+// implementations where multiple clients need to synchronize their seed across instances together.
+//
+// The seed is copied, so the caller may reuse input afterwards.
 func (s *RXVerifier) SetCurrentSeed(input []byte) {
 	s.seedMu.Lock()
 	defer s.seedMu.Unlock()
-	s.currentSeed = input
+	s.currentSeed = bytes.Clone(input)
 }
 
 // CurrentSeed returns a copy of the seed this verifier believes the daemon is
@@ -392,33 +453,21 @@ func (s *RXVerifier) SetCurrentSeed(input []byte) {
 func (s *RXVerifier) CurrentSeed() []byte {
 	s.seedMu.RLock()
 	defer s.seedMu.RUnlock()
-	if s.currentSeed == nil {
-		return nil
-	}
 	return bytes.Clone(s.currentSeed)
 }
 
-// seedMatches reports whether seed is already the verifier's current seed,
-// taking the read lock for the comparison.
-func (s *RXVerifier) seedMatches(seed []byte) bool {
+// seedState reports the current reseed generation and whether seed is already
+// the verifier's current seed, under the read lock.
+func (s *RXVerifier) seedState(seed []byte) (gen uint64, matches bool) {
 	s.seedMu.RLock()
 	defer s.seedMu.RUnlock()
-	return bytes.Equal(seed, s.currentSeed)
+	return s.seedGen, s.currentSeed != nil && bytes.Equal(seed, s.currentSeed)
 }
 
 // drainAndClose closes resp.Body on every code path, first draining a bounded
 // amount of any unread remainder so the underlying connection can go back to
-// the transport's keep-alive pool instead of being torn down. Prior to this,
-// no code path in this file closed the body at all, leaking a connection/file
-// descriptor per call.
+// the transport's keep-alive pool instead of being torn down.
 func drainAndClose(resp *http.Response) {
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
 }
-
-var badSeed = errors.New("seed in the hashing daemon does not match provided seed")
-var notInitialized = errors.New("hashing daemon not initialized")
-var invalidBody = errors.New("invalid body")
-var badHeader = errors.New("bad content-type header")
-var invalidResponse = errors.New("unhandled status response from verification daemon")
-var payloadSize = errors.New("the POST body is too large")
