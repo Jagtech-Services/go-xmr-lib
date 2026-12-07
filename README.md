@@ -2,7 +2,7 @@
 
 Go library for Monero pool software: block template handling, address
 validation, RandomX hash verification through
-[randomx-service](https://github.com/tevador/randomx-service), and JSON-RPC
+[randomx-service](https://github.com/Jagtech-Services/randomx-service), and JSON-RPC
 clients for `monerod` and `monero-wallet-rpc`.
 
 ```
@@ -47,14 +47,39 @@ if err := v.CheckAlgorithm(ctx, hashValidation.AlgorithmRX0); err != nil { /* wr
 hash, err := v.HashWithContext(ctx, hashingBlob, seed)
 ```
 
+Across the RandomX v2 fork, one verifier and one daemon serve both variants.
+Pick the variant per share from the block it was mined for:
+
+```go
+v := hashValidation.NewRXVerifier("http://127.0.0.1:39093")
+info, err := v.InfoWithContext(ctx)
+if err != nil || !info.Supports(hashValidation.AlgorithmRX2) { /* daemon too old for the fork */ }
+v.AdoptSeedSlots(ctx) // remember as many seeds as the daemon holds
+
+algorithm := hashValidation.AlgorithmRX0
+if block.MajorVersion >= rxV2MajorVersion {
+	algorithm = hashValidation.AlgorithmRX2
+}
+hash, err := v.HashAlgorithmWithContext(ctx, algorithm, hashingBlob, seed)
+```
+
 - An error never means "invalid share". `ErrInvalidBody`, `ErrPayloadTooLarge`
   and `ErrBadHeader` mean the request was refused; everything else is an
   infrastructure failure. `errors.As` to `*StatusError` gives the HTTP status.
-- randomx-service holds one seed. The verifier pushes the seed when it
-  changes, and again (once) if the daemon answers 403 or 422.
-- A verifier is bound to one daemon and a daemon runs one RandomX variant. To
-  validate rx/0 and rx/2 work side by side, run one daemon per variant and hold
-  one verifier for each.
+- The verifier pushes a seed the first time it is used, and again (once) if
+  the daemon answers 403 or 422 for it. Upstream randomx-service holds one
+  seed, so alternating between two rebuilds the dataset every time. The
+  [Jagtech fork](https://github.com/Jagtech-Services/randomx-service) holds
+  several (`-seeds`, default 3); tell the verifier with `SetSeedSlots` or
+  `AdoptSeedSlots` and it stops re-sending seeds the daemon still has.
+- `rx/0` is RandomX v1 and `rx/2` is RandomX v2; there is no `rx/1`. Both use
+  the same seed, cache and dataset. `HashAlgorithmWithContext` (or
+  `SetAlgorithm` for `HashWithContext`) asks for a variant with the
+  `RandomX-Algorithm` header and requires the daemon to confirm it in the
+  response, which the fork does from v1.1.0. A daemon that ignores the header
+  gets `ErrAlgorithmMismatch` instead of having its rx/0 hash taken for rx/2.
+  With no variant chosen, nothing is sent and the daemon's default applies,
+  exactly as before.
 - `HashWithContext` returns the raw RandomX hash. `hashValidation.Commitment`
   computes the RandomX commitment for chains that compare that against the
   difficulty.
@@ -87,12 +112,14 @@ go test -race ./...
 
 Three tests talk to real services and skip when there is none to talk to:
 `MONERO_DAEMON`, `MONERO_WALLET`, and `RANDOMX_SERVICE_ADDR` (which runs the
-RandomX reference vectors for whichever variant the daemon reports; it reseeds
-the daemon, so do not aim it at production).
+RandomX reference vectors for the daemon's default variant and for every
+variant it offers per request; it reseeds the daemon, so do not aim it at
+production).
 
 The `integration` package runs the library against real services: monerod in
-regtest mode, monero-wallet-rpc and randomx-service. CI starts them fresh for
-every run. To run it locally, start the stack and point the tests at it:
+regtest mode, monero-wallet-rpc and randomx-service (the fork, built from the
+commit pinned in `.github/workflows/test.yml`, in cache-only mode). CI starts
+them fresh for every run. To run it locally, start the stack and point the tests at it:
 
 ```
 MONERO_BIN=/path/to/monero RANDOMX_SERVICE_BIN=/path/to/randomx-service ./integration/stack.sh &
