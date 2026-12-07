@@ -1,6 +1,6 @@
 syntax = "proto2";
 package support;
-option go_package = "github.com/Jagtech-Services/go-xmr-lib/pool";
+option go_package = "github.com/Jagtech-Services/go-xmr-lib/support/pool;pool";
 enum POOLTYPE {
   PPLNS = 0;
   PPS = 1;
@@ -70,6 +70,8 @@ message BlockTemplate {
   required string blocktemplate_blob = 5;
   required string prev_hash = 6;
   required string seed_hash = 7;
+  // Seed of the next RandomX epoch, once the daemon reports it.
+  optional string next_seed_hash = 8;
 }
 
 message MinerData {
