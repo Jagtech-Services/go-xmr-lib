@@ -27,3 +27,66 @@ jobs:
         run: |
           go test ./support -run '^$' -fuzz FuzzParseBlockFromTemplateBlob -fuzztime 20s
           go test ./support -run '^$' -fuzz FuzzValidateAddress -fuzztime 20s
+
+  # Runs the library against real services: monerod in regtest mode (no sync,
+  # mines on demand), monero-wallet-rpc and randomx-service. Everything is
+  # started fresh for the job and discarded with it.
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MONERO_VERSION: v0.18.5.4
+      # From https://www.getmonero.org/downloads/hashes.txt
+      MONERO_SHA256: ba2928962c101b609434bf8c1b43ad59ebe96c5525977284ca599d8bf0f02d10
+      RANDOMX_SERVICE_REF: 42ce7c255b89d2d178c12727c27b83d422af6938
+      RANDOMX_SERVICE_ADDR: http://127.0.0.1:39093
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: cache monero binaries
+        id: monero
+        uses: actions/cache@v4
+        with:
+          path: ~/monero
+          key: monero-${{ env.MONERO_VERSION }}-${{ env.MONERO_SHA256 }}
+      - name: download monero
+        if: steps.monero.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o monero.tar.bz2 "https://downloads.getmonero.org/cli/monero-linux-x64-${MONERO_VERSION}.tar.bz2"
+          echo "${MONERO_SHA256}  monero.tar.bz2" | sha256sum -c -
+          mkdir -p ~/monero
+          tar -xjf monero.tar.bz2 -C ~/monero --strip-components=1
+
+      - name: cache randomx-service
+        id: randomx
+        uses: actions/cache@v4
+        with:
+          path: ~/randomx-service
+          key: randomx-service-${{ runner.os }}-${{ env.RANDOMX_SERVICE_REF }}
+      - name: build randomx-service
+        if: steps.randomx.outputs.cache-hit != 'true'
+        run: |
+          git init -q rxs-src && cd rxs-src
+          git remote add origin https://github.com/tevador/randomx-service
+          git fetch -q --depth 1 origin "$RANDOMX_SERVICE_REF"
+          git checkout -q FETCH_HEAD
+          git submodule update -q --init --recursive --depth 1
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target randomx-service -j "$(nproc)"
+          mkdir -p ~/randomx-service
+          cp build/randomx-service ~/randomx-service/
+
+      - name: start stack
+        run: |
+          MONERO_BIN=~/monero RANDOMX_SERVICE_BIN=~/randomx-service/randomx-service \
+            ./integration/stack.sh > stack.log 2>&1 &
+      - name: integration tests
+        run: go test -tags integration -count=1 -timeout 20m -v ./integration
+      - name: RandomX reference vectors
+        run: go test -count=1 -v -run 'LiveDaemon' ./hashValidation
+      - name: stack log
+        if: failure()
+        run: tail -n 300 stack.log

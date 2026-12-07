@@ -90,6 +90,15 @@ Three tests talk to real services and skip when there is none to talk to:
 RandomX reference vectors for whichever variant the daemon reports; it reseeds
 the daemon, so do not aim it at production).
 
+The `integration` package runs the library against real services: monerod in
+regtest mode, monero-wallet-rpc and randomx-service. CI starts them fresh for
+every run. To run it locally, start the stack and point the tests at it:
+
+```
+MONERO_BIN=/path/to/monero RANDOMX_SERVICE_BIN=/path/to/randomx-service ./integration/stack.sh &
+go test -tags integration ./integration
+```
+
 `support/pool/main.pb.go` is generated:
 
 ```
