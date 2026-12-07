@@ -68,9 +68,14 @@ type BlockTemplate struct {
 	SeedHeight   int
 	Template     serialization.Block
 	// Difficulty is the low 64 bits; RawResponse.Result has the wide form.
-	Difficulty     uint64
-	Height         int
-	RawTemplate    string
+	Difficulty  uint64
+	Height      int
+	RawTemplate string
+	// ReservedOffset is monerod's reserved_offset: where the reserved extra
+	// nonce starts in the template blob. monerod assumes a one byte length
+	// in front of the nonce, so for a reserve size of 128 or more (a two
+	// byte length) it is one too low. Template.MinerTxn.Extra.UpdateNonce
+	// does not depend on it.
 	ReservedOffset int
 	RawResponse    BlockTemplateResponse
 }

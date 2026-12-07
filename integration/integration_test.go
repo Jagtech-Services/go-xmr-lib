@@ -120,9 +120,11 @@ func TestMain(m *testing.M) {
 			return err
 		}
 		address = addr.Address
-		// Coinbase outputs unlock after 60 blocks. 260 blocks leave 200 spendable
-		// outputs, enough for the 128+ transaction test, and plenty of decoys.
-		return mine(260)
+		// Coinbase outputs unlock after 60 blocks, and the wallet spends two
+		// outputs per transfer where it can. 460 blocks leave 400 spendable
+		// outputs: enough for the 135 transfers of
+		// TestBlockWithManyTransactions with room to spare.
+		return mine(460)
 	}
 	if err := setup(); err != nil {
 		fmt.Fprintln(os.Stderr, "integration setup failed:", err)
@@ -233,13 +235,22 @@ func TestTemplateRoundTripAndSubmit(t *testing.T) {
 		}
 		if reserve > 0 {
 			// reserved_offset must point at the extra nonce in the blob.
+			//
+			// monerod computes it as "end of the tx public key + 2", which
+			// assumes a one byte length in front of the nonce. From 128
+			// bytes up that length is a two byte varint, so monerod's
+			// offset is one short and points at the length's second byte.
 			fill := bytes.Repeat([]byte{0xa5}, reserve)
 			if err := bt.Template.MinerTxn.Extra.UpdateNonce(fill); err != nil {
 				t.Fatal(err)
 			}
 			blob := bt.Template.GetBlob()
-			if !bytes.Equal(blob[bt.ReservedOffset:bt.ReservedOffset+reserve], fill) {
-				t.Fatalf("reserve %d: extra nonce is not at reserved_offset %d", reserve, bt.ReservedOffset)
+			offset := bt.ReservedOffset
+			if reserve >= 128 {
+				offset++
+			}
+			if !bytes.Equal(blob[offset:offset+reserve], fill) {
+				t.Fatalf("reserve %d: extra nonce is not at offset %d (reserved_offset %d)", reserve, offset, bt.ReservedOffset)
 			}
 		}
 		bt.Template.Nonce = 0x01020304
@@ -278,8 +289,10 @@ func TestRandomXMatchesDaemon(t *testing.T) {
 		err = rpc(daemonURL, "calc_pow", map[string]any{
 			"major_version": bt.Template.MajorVersion,
 			"height":        bt.Height,
-			"block_blob":    hex.EncodeToString(bt.Template.GetBlob()),
-			"seed_hash":     bt.SeedHash,
+			// Despite its name this is hashed as given, so it has to be
+			// the hashing blob, not the block.
+			"block_blob": hex.EncodeToString(hashingBlob),
+			"seed_hash":  bt.SeedHash,
 		}, &want)
 		if err != nil {
 			t.Fatal(err)
