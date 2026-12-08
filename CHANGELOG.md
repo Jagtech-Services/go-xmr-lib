@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.1.0](https://github.com/Jagtech-Services/go-xmr-lib/compare/v1.0.4...v1.1.0) (2026-12-08)
+
+
+### Features
+
+* **hashValidation:** select the RandomX variant per request and track seed slots ([c2eb78f](https://github.com/Jagtech-Services/go-xmr-lib/commit/c2eb78f1f949753701cfe000be7c8029e16e118a))
+
+
+### Bug Fixes
+
+* **daemon:** send params as an object, return JSON-RPC errors, add Client and SubmitBlock ([75e8c82](https://github.com/Jagtech-Services/go-xmr-lib/commit/75e8c82b8f4bbb5f66ff418cfca29740a1e3ee31))
+* **hashValidation:** never return a nil hash without an error, heal seed mismatches, serialize reseeds ([edef355](https://github.com/Jagtech-Services/go-xmr-lib/commit/edef355ad25880054595c103888041816e9bd48b))
+* **proto:** correct go_package and carry next_seed_hash on BlockTemplate ([ccc4a48](https://github.com/Jagtech-Services/go-xmr-lib/commit/ccc4a48bd1fa512791c03a8fe8aa0486631efe52))
+* **support:** serialize the tx count as a varint, bounds-check template parsing, validate address length ([ded4805](https://github.com/Jagtech-Services/go-xmr-lib/commit/ded4805ba8a3aa1435f8f894a5d8526fe134f05b))
+* **wallet:** treat every unconfirmed transfer outcome as ambiguous, report store errors ([2063e8a](https://github.com/Jagtech-Services/go-xmr-lib/commit/2063e8ae6be34d849cb5375bd1d257a236a359d4))
+
 ## [1.0.4](https://github.com/Snipa22/go-xmr-lib/compare/v1.0.3...v1.0.4) (2026-10-11)
 
 
