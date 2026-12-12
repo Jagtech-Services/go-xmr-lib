@@ -116,3 +116,8 @@ modules.xml
 .idea/sonarlint
 
 # End of https://www.toptal.com/developers/gitignore/api/go,jetbrains+all
+
+# Local Python tooling (e.g. grpcio-tools for regenerating support/pool), never part of the module
+*.whl
+*.tar.gz
+.venv/
