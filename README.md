@@ -76,11 +76,19 @@ hash, err := v.HashWithContext(ctx, hashingBlob, seed) // seed: the 32 bytes of 
   response, which the fork does from v1.1.0. A daemon that ignores the header
   gets `ErrAlgorithmMismatch` instead of having its rx/0 hash taken for rx/2.
 - With no variant chosen, no header is sent and the daemon's default applies.
-  If the daemon reports its variant in the response, the verifier remembers
-  the first one (`ObservedAlgorithm`) and fails every later answer that
-  reports another variant, or none, with `ErrAlgorithmMismatch`, so a daemon
-  restarted with a different `-algo` cannot slip in hashes of the wrong
-  variant. `SetAlgorithm` clears what was remembered.
+  The verifier remembers the variant of the first answer (`ObservedAlgorithm`):
+  its `RandomX-Algorithm` header, or rx/0 if it has none, because every
+  randomx-service that does not send the header (upstream, and the fork
+  before v1.1.0) computes only rx/0. Every later answer for another variant
+  fails with `ErrAlgorithmMismatch`, so a daemon restarted with a different
+  `-algo` cannot slip in hashes of the wrong variant. `SetAlgorithm` clears
+  what was remembered.
+- Rolling randomx-service back to a build without the header, or upgrading
+  from one to the fork with its default `-algo rx/0`, is therefore not a
+  change. Switching a daemon's default between rx/0 and rx/2 is, and so is
+  rolling back to a build without the header from a daemon that defaulted
+  to rx/2: every default-mode hash then fails until `SetAlgorithm("")` is
+  called or the process restarts.
 - The verifier does not follow HTTP redirects; a 3xx is an `ErrInvalidResponse`.
 
 ### Across the RandomX v2 fork
@@ -240,8 +248,14 @@ Behaviour changes:
   - `POST /seed` is bounded by `SeedTimeout` (2 minutes, or the
     constructor's timeout if that is longer) instead of the constructor's
     timeout (10 seconds by default).
-  - In default mode a change in the variant the daemon reports fails with
-    `ErrAlgorithmMismatch` (see `ObservedAlgorithm`).
+  - In default mode the verifier remembers the variant of the first answer
+    (an answer without the `RandomX-Algorithm` header counts as rx/0) and
+    fails every later answer for another variant with
+    `ErrAlgorithmMismatch` (see `ObservedAlgorithm`). Restarting
+    randomx-service with a different default variant therefore stops
+    default-mode hashing until `SetAlgorithm("")` is called or the process
+    restarts; rolling back to a build without the header does not, unless
+    the daemon defaulted to rx/2.
   - Redirects are not followed.
   - `Hash`, `NewSeed` and `Info` are deprecated in favour of their
     `WithContext` forms; they still work.

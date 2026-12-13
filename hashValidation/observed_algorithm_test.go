@@ -101,49 +101,92 @@ func TestDefaultModeRemembersReportedVariant(t *testing.T) {
 		}
 	})
 
-	t.Run("header disappears", func(t *testing.T) {
-		v := NewRXVerifier(variantDaemon(t, func(n int64) string {
-			if n == 1 {
-				return AlgorithmRX0
-			}
-			return "" // e.g. replaced by a daemon that predates the header
-		}).URL)
-		if _, err := v.HashWithContext(ctx, []byte("in"), seed); err != nil {
-			t.Fatal(err)
-		}
-		if h, err := v.HashWithContext(ctx, []byte("in"), seed); !errors.Is(err, ErrAlgorithmMismatch) || h != nil {
-			t.Fatalf("hash without the header after rx/0: %x %v, want ErrAlgorithmMismatch", h, err)
-		}
-	})
-
-	t.Run("upstream daemon never sends the header", func(t *testing.T) {
-		v := NewRXVerifier(variantDaemon(t, func(int64) string { return "" }).URL)
-		for i := 0; i < 3; i++ {
+	// Every randomx-service that sends no RandomX-Algorithm header computes
+	// rx/0 only, so an answer without it stands for rx/0.
+	for _, tc := range []struct {
+		name          string
+		before, after string // the header of the first answer and of the rest
+		wantErr       bool
+		wantObserved  string
+	}{
+		// randomx-service rolled back from the fork to a build without the
+		// header: the variant did not change.
+		{"rollback from rx/0 to no header", AlgorithmRX0, "", false, AlgorithmRX0},
+		{"rollback from rx/2 to no header", AlgorithmRX2, "", true, AlgorithmRX2},
+		// upstream randomx-service replaced by the fork.
+		{"upgrade from no header to rx/0", "", AlgorithmRX0, false, AlgorithmRX0},
+		{"upgrade from no header to RX/0", "", "RX/0", false, AlgorithmRX0},
+		{"upgrade from no header to rx/2", "", AlgorithmRX2, true, AlgorithmRX0},
+		{"never a header", "", "", false, AlgorithmRX0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := NewRXVerifier(variantDaemon(t, func(n int64) string {
+				if n == 1 {
+					return tc.before
+				}
+				return tc.after
+			}).URL)
 			if _, err := v.HashWithContext(ctx, []byte("in"), seed); err != nil {
-				t.Fatalf("hash %d: %v", i, err)
+				t.Fatal(err)
 			}
-		}
-		if got := v.ObservedAlgorithm(); got != "" {
-			t.Fatalf("ObservedAlgorithm = %q, want empty", got)
-		}
-	})
+			for i := 0; i < 3; i++ {
+				h, err := v.HashWithContext(ctx, []byte("in"), seed)
+				if tc.wantErr {
+					if !errors.Is(err, ErrAlgorithmMismatch) || h != nil {
+						t.Fatalf("hash %d: %x %v, want no hash and ErrAlgorithmMismatch", i, h, err)
+					}
+				} else if err != nil || hex.EncodeToString(h) != variantHash(tc.after) {
+					t.Fatalf("hash %d: %x %v, want the daemon's hash", i, h, err)
+				}
+			}
+			if got := v.ObservedAlgorithm(); got != tc.wantObserved {
+				t.Fatalf("ObservedAlgorithm = %q, want %q", got, tc.wantObserved)
+			}
+			err := v.CheckAlgorithm(ctx, AlgorithmRX0) // the stub's /info defaults to rx/0
+			if wantCheck := tc.wantObserved == AlgorithmRX0; (err == nil) != wantCheck {
+				t.Fatalf("CheckAlgorithm(rx/0) = %v", err)
+			}
+		})
+	}
+}
 
-	t.Run("header appears after none", func(t *testing.T) {
-		v := NewRXVerifier(variantDaemon(t, func(n int64) string {
-			if n == 1 {
-				return ""
+// A pool in default mode (no SetAlgorithm, as both pools run) keeps
+// validating when randomx-service is rolled back from the fork to a build
+// without the RandomX-Algorithm header: such a build computes rx/0, the
+// variant remembered, so no hash fails and nothing has to be reset.
+func TestDefaultModeSurvivesRollbackToDaemonWithoutHeader(t *testing.T) {
+	var header atomic.Value
+	header.Store(AlgorithmRX0) // the fork with its default -algo
+	v := NewRXVerifier(variantDaemon(t, func(int64) string { return header.Load().(string) }).URL)
+	seed := []byte("seed")
+	if _, err := v.Hash([]byte("in"), seed); err != nil {
+		t.Fatal(err)
+	}
+	header.Store("") // rolled back
+	var wg sync.WaitGroup
+	var fails atomic.Int64
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if h, err := v.Hash([]byte("in"), seed); err != nil || hex.EncodeToString(h) != variantHash("") {
+				fails.Add(1)
+				t.Errorf("after the rollback: %x %v", h, err)
 			}
-			return AlgorithmRX2
-		}).URL)
-		for i := 0; i < 2; i++ {
-			if _, err := v.HashWithContext(ctx, []byte("in"), seed); err != nil {
-				t.Fatalf("hash %d: %v", i, err)
-			}
-		}
-		if got := v.ObservedAlgorithm(); got != AlgorithmRX2 {
-			t.Fatalf("ObservedAlgorithm = %q, want rx/2", got)
-		}
-	})
+		}()
+	}
+	wg.Wait()
+	if fails.Load() != 0 {
+		t.Fatalf("%d/32 hashes failed after the rollback", fails.Load())
+	}
+	if got := v.ObservedAlgorithm(); got != AlgorithmRX0 {
+		t.Fatalf("ObservedAlgorithm = %q, want rx/0", got)
+	}
+	// Rolling forward to a fork whose default is rx/2 is a change.
+	header.Store(AlgorithmRX2)
+	if _, err := v.Hash([]byte("in"), seed); !errors.Is(err, ErrAlgorithmMismatch) {
+		t.Fatalf("after a switch to rx/2: %v, want ErrAlgorithmMismatch", err)
+	}
 }
 
 // Concurrent first answers that disagree: exactly one variant is remembered,

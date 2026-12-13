@@ -143,8 +143,9 @@ type RXVerifier struct {
 	// algorithm is the variant HashWithContext asks for; empty leaves the
 	// choice to the daemon.
 	algorithm string
-	// observedAlgorithm is the first non-empty RandomX-Algorithm a daemon
-	// reported for a request that named no variant; see ObservedAlgorithm.
+	// observedAlgorithm is the variant of the first 200 answer to a request
+	// that named no variant (rx/0 if it had no RandomX-Algorithm header);
+	// see ObservedAlgorithm.
 	observedAlgorithm string
 
 	// seedTimeout bounds each POST /seed, in nanoseconds; see SetSeedTimeout.
@@ -286,8 +287,9 @@ func (s *RXVerifier) Hash(input []byte, seed []byte) ([]byte, error) {
 //
 // What is returned is the RAW RandomX hash for the variant chosen with
 // SetAlgorithm, or for the daemon's default variant if none was chosen (see
-// CheckAlgorithm). With none chosen, a daemon that reports the variant it used
-// must keep reporting the same one (see ObservedAlgorithm). Use
+// CheckAlgorithm). With none chosen, the daemon's answers must keep standing
+// for the same variant, an answer without the RandomX-Algorithm header
+// counting as rx/0 (see ObservedAlgorithm). Use
 // HashAlgorithmWithContext to pick the variant per call.
 // It is not a PoW commitment: where the chain compares a commitment against
 // the difficulty, pass the result through Commitment.
@@ -600,38 +602,46 @@ func (s *RXVerifier) SetAlgorithm(algorithm string) error {
 	return nil
 }
 
-// ObservedAlgorithm returns the variant the daemon reported, in its
-// RandomX-Algorithm response header, for the first hash request that named no
-// variant (HashWithContext or Hash with no SetAlgorithm choice), or "" if
-// there has been none or the daemon does not send the header, as upstream
-// randomx-service does not.
+// ObservedAlgorithm returns the variant of the first successful answer to a
+// hash request that named no variant (HashWithContext or Hash with no
+// SetAlgorithm choice), or "" if there has been none.
+//
+// The variant of an answer is its RandomX-Algorithm response header. An
+// answer without the header counts as AlgorithmRX0: every randomx-service
+// that does not send the header (upstream, and the Jagtech fork before
+// v1.1.0) computes RandomX v1 and nothing else.
 //
 // Once a variant is remembered, every later answer to such a request must
-// report the same one, compared without regard to case. An answer that
-// reports another variant, or none, fails that call with ErrAlgorithmMismatch
-// and returns no hash, so a daemon restarted with a different -algo cannot
-// slip hashes of the wrong variant into share validation. The remembered
-// value is kept until SetAlgorithm is called. Requests that name a variant
-// (HashAlgorithmWithContext, or with SetAlgorithm set) neither set nor check
-// it: their answer must confirm the variant asked for instead.
+// stand for the same one, compared without regard to case. An answer for
+// another variant fails that call with ErrAlgorithmMismatch and returns no
+// hash, so a daemon restarted with a different -algo cannot slip hashes of
+// the wrong variant into share validation. Replacing a daemon that reports
+// rx/0 with one that sends no header, or the other way round, is not a
+// change; replacing one that reports rx/2 with one that sends no header is.
+// The remembered value is kept until SetAlgorithm is called. Requests that
+// name a variant (HashAlgorithmWithContext, or with SetAlgorithm set)
+// neither set nor check it: their answer must confirm the variant asked for
+// instead.
 func (s *RXVerifier) ObservedAlgorithm() string {
 	s.seedMu.RLock()
 	defer s.seedMu.RUnlock()
 	return s.observedAlgorithm
 }
 
-// observeDefaultAlgorithm checks got, the RandomX-Algorithm header of a 200
-// answer to a request that named no variant, against the variant remembered
-// from earlier answers, remembering got if there is none yet. Concurrent
-// first answers agree on one of them: the first to take the write lock.
-func (s *RXVerifier) observeDefaultAlgorithm(got string) error {
+// observeDefaultAlgorithm checks header, the RandomX-Algorithm header of a
+// 200 answer to a request that named no variant, against the variant
+// remembered from earlier answers, remembering it if there is none yet. A
+// missing header stands for rx/0; see ObservedAlgorithm. Concurrent first
+// answers agree on one of them: the first to take the write lock.
+func (s *RXVerifier) observeDefaultAlgorithm(header string) error {
+	got := header
+	if got == "" {
+		got = AlgorithmRX0
+	}
 	s.seedMu.RLock()
 	seen := s.observedAlgorithm
 	s.seedMu.RUnlock()
 	if seen == "" {
-		if got == "" {
-			return nil // nothing reported yet, as from upstream randomx-service
-		}
 		s.seedMu.Lock()
 		if s.observedAlgorithm == "" {
 			s.observedAlgorithm = got
@@ -642,11 +652,12 @@ func (s *RXVerifier) observeDefaultAlgorithm(got string) error {
 	if strings.EqualFold(got, seen) {
 		return nil
 	}
-	if got == "" {
-		got = "no " + algorithmHeader + " response header"
+	reported := got
+	if header == "" {
+		reported = "no " + algorithmHeader + " response header (an rx/0 answer)"
 	}
-	return fmt.Errorf("%w: %s reported %s for a request that named no variant, after earlier answers reported %s",
-		ErrAlgorithmMismatch, s.uri, got, seen)
+	return fmt.Errorf("%w: %s reported %s for a request that named no variant, after earlier answers stood for %s",
+		ErrAlgorithmMismatch, s.uri, reported, seen)
 }
 
 // Algorithm returns the variant set with SetAlgorithm, or "" if the choice is
