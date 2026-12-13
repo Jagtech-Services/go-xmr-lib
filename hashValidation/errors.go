@@ -29,8 +29,9 @@ var (
 	ErrEmptySeed = errors.New("seed is empty")
 	// ErrAlgorithmMismatch is returned by CheckAlgorithm, by a hash call
 	// whose response does not confirm the variant that was asked for, and by
-	// a hash call that named no variant whose response reports a different
-	// variant, or none, after an earlier one reported a variant (see
+	// a hash call that named no variant whose response stands for a
+	// different variant than earlier ones did (a response without the
+	// RandomX-Algorithm header stands for rx/0; see
 	// RXVerifier.ObservedAlgorithm). It is an infrastructure error; no hash
 	// is returned with it.
 	ErrAlgorithmMismatch = errors.New("verification daemon runs a different RandomX variant")
