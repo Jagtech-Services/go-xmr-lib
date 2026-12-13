@@ -23,7 +23,8 @@ var ErrBlobTruncated = errors.New("block blob is truncated")
 // a miner transaction that is not a single coinbase input, an output type
 // other than txout_to_key / txout_to_tagged_key, a non-zero RingCT type, or
 // bytes left over after the transaction hashes. Refusing these is deliberate:
-// guessing at them produces a block the daemon rejects.
+// guessing at them produces a block the daemon rejects. A Monero v17 (FCMP++
+// and Carrot) template is one of them; see ParseBlockFromTemplateBlob.
 var ErrUnsupportedBlock = errors.New("block blob uses an unsupported layout")
 
 // Output-type tags of the miner transaction outputs this package understands.
@@ -70,6 +71,13 @@ The blob is untrusted input: every read is bounds checked and a malformed or
 truncated blob returns an error wrapping ErrBlobTruncated, never a panic. A
 blob whose layout this package cannot reproduce byte for byte returns an error
 wrapping ErrUnsupportedBlock.
+
+It implements Monero's block layout for major versions 1 to 16. Version 17
+(FCMP++ and Carrot, the hard fork that also brings RandomX v2) is not
+supported yet: its miner output is a Carrot output (tag 0x01) and its blocks
+end with the FCMP++ tree layer count and tree root after the transaction
+hashes, and either one makes this function return ErrUnsupportedBlock. The
+major version itself is not checked.
 */
 func ParseBlockFromTemplateBlob(blob string) (serialization.Block, error) {
 	var b serialization.Block
@@ -228,7 +236,15 @@ func ParseBlockFromTemplateBlob(blob string) (serialization.Block, error) {
 /*
 GetBlockHashingBlob
 
-Given a block object from the serialization library, it will convert the header of the object into a miner-hashable object
+Given a block object from the serialization library, it will convert the header of the object into a miner-hashable object.
+
+It implements get_block_hashing_blob for major versions 1 to 16, where the
+transaction tree holds the miner transaction hash followed by the transaction
+hashes. Version 17 (FCMP++ and Carrot) is not supported yet: it also puts the
+FCMP++ tree layer count and tree root into that tree, which this function
+does not, so the result would be wrong for a v17 block.
+ParseBlockFromTemplateBlob refuses v17 templates, so a block it returned is
+always one this function handles.
 */
 func GetBlockHashingBlob(b serialization.Block) ([]byte, error) {
 	// Source: cryptonote_format_utils.cpp
@@ -261,6 +277,10 @@ NOT Keccak256(hashing_blob) alone (which was the previous bug),
 and NOT Keccak256(full_block_blob) (which was also wrong).
 
 Returns an error if GetBlockHashingBlob fails (e.g., malformed block structure).
+
+Like GetBlockHashingBlob, it implements major versions 1 to 16 only; a v17
+(FCMP++ and Carrot) block ID would differ, and such templates are refused by
+ParseBlockFromTemplateBlob.
 */
 func GetBlockID(b serialization.Block) ([32]byte, error) {
 	var zeroHash [32]byte
