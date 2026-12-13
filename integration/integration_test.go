@@ -12,6 +12,7 @@ import (
 	"math/bits"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -378,6 +379,58 @@ func TestRandomXMatchesDaemon(t *testing.T) {
 	}
 	if !bytes.Equal(after, rx0) {
 		t.Errorf("hash after the seed was evicted and pushed again = %x, want %x", after, rx0)
+	}
+
+	// What the fork reports about itself from 1.2.0. The seed was just
+	// hashed with, so it is in a ready slot.
+	info, err = rx.InfoWithContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Build == "" {
+		t.Logf("randomx-service %s does not report its slots; skipping that leg", info.RandomxService)
+		return
+	}
+	if info.RandomX == "" || (info.Mode != hashValidation.ModeLight && info.Mode != hashValidation.ModeFullMemory) {
+		t.Errorf("info: randomx = %q, mode = %q", info.RandomX, info.Mode)
+	}
+	if len(info.Slots) != info.SeedSlots {
+		t.Errorf("info lists %d slots, seed_slots is %d", len(info.Slots), info.SeedSlots)
+	}
+	if info.Builds == 0 {
+		t.Errorf("info counts no builds, after hashing: %+v", info)
+	}
+	var ready []string
+	held := false
+	for i, slot := range info.Slots {
+		if slot.Slot != i {
+			t.Errorf("slot %d is numbered %d", i, slot.Slot)
+		}
+		switch slot.State {
+		case hashValidation.SlotReady:
+			ready = append(ready, slot.Seed)
+			held = held || slot.Seed == hex.EncodeToString(seed)
+		case hashValidation.SlotBuilding:
+			if slot.Seed == "" {
+				t.Errorf("slot %d is building without a seed", i)
+			}
+		case hashValidation.SlotEmpty:
+			if slot.Seed != "" {
+				t.Errorf("slot %d is empty with seed %s", i, slot.Seed)
+			}
+		default:
+			t.Errorf("slot %d has state %q", i, slot.State)
+		}
+	}
+	if !held {
+		t.Errorf("no ready slot holds the seed just hashed with: %+v", info.Slots)
+	}
+	// Seeds lists the same seeds as the ready slots, in order of use.
+	seeds := slices.Clone(info.Seeds)
+	slices.Sort(seeds)
+	slices.Sort(ready)
+	if !slices.Equal(seeds, ready) {
+		t.Errorf("seeds = %q, the ready slots hold %q", info.Seeds, ready)
 	}
 }
 

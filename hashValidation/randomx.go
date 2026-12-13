@@ -705,6 +705,12 @@ func (s *RXVerifier) Info() (*ValidatorInfo, error) {
 
 // InfoWithContext returns the information available from the /info endpoint in
 // the daemon, aborting the request as soon as ctx is done.
+//
+// Like every request it leaves a keep-alive connection behind, and
+// randomx-service up to 1.1.0 loads no seed while another connection to it is
+// open (the fork from 1.2.0 has no such limit). When polling such a daemon,
+// leave more than 5 seconds between calls: it closes a connection that has
+// had no request for that long.
 func (s *RXVerifier) InfoWithContext(ctx context.Context) (*ValidatorInfo, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.uri+"/info", nil)
 	if err != nil {
