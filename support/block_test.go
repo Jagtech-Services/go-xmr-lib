@@ -2,8 +2,8 @@ package support
 
 import (
 	"bytes"
+	"crypto/rand"
 	"fmt"
-	"math/rand"
 	"testing"
 )
 
@@ -104,7 +104,7 @@ func TestNonceChanges(t *testing.T) {
 	if len(b.MinerTxn.Extra.Nonce) != 60 {
 		t.Fatal("Did not write 60 bytes as expected into the nonce space")
 	}
-	if bytes.Compare(token, b.MinerTxn.Extra.Nonce) != 0 {
+	if !bytes.Equal(token, b.MinerTxn.Extra.Nonce) {
 		t.Fatal("Did not write correct data into nonce")
 	}
 	token = make([]byte, 65)
