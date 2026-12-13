@@ -11,12 +11,15 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Jagtech-Services/go-xmr-lib/internal/httpclient"
 )
 
-// DefaultRXVerifierTimeout bounds every HTTP request an RXVerifier issues.
+// DefaultRXVerifierTimeout bounds every GET /info and POST /hash request an
+// RXVerifier issues. POST /seed has its own, longer bound:
+// DefaultRXVerifierSeedTimeout.
 //
 // The zero-value http.Client this type previously used had NO timeout at all,
 // so a single hung request against randomx-service (GC pause, seed-cache
@@ -26,10 +29,23 @@ import (
 // saturated with near-idle CPU.
 //
 // A RandomX hash round-trip against a healthy daemon completes in
-// milliseconds; nothing legitimate here takes ten seconds. If it does, the
-// daemon is genuinely stuck and the caller needs the call to fail fast rather
-// than lose a worker.
+// milliseconds, so ten seconds is ample for /hash and /info. If one takes
+// longer, the daemon is stuck or busy rebuilding a dataset (randomx-service
+// pauses hashing while it reseeds), and the caller needs the call to fail
+// rather than lose a worker.
 const DefaultRXVerifierTimeout = 10 * time.Second
+
+// DefaultRXVerifierSeedTimeout bounds every POST /seed request an RXVerifier
+// issues, unless changed with SetSeedTimeout.
+//
+// /seed answers only once the daemon holds the seed. In randomx-service's
+// default full-memory mode that means building a 2 GiB dataset, which took
+// 14 to 30 seconds on a 4-vCPU host; light mode and many-core hosts are
+// faster, small or busy hosts slower. A daemon that builds one seed at a time
+// also makes a /seed for a seed that is already being built wait for that
+// build. Two minutes covers that with room to spare while still ending a
+// request to a daemon that is truly stuck.
+const DefaultRXVerifierSeedTimeout = 2 * time.Minute
 
 // DefaultRXVerifierMaxIdleConnsPerHost is the keep-alive pool size this type's
 // HTTP transport holds open per backend.
@@ -127,6 +143,9 @@ type RXVerifier struct {
 	// choice to the daemon.
 	algorithm string
 
+	// seedTimeout bounds each POST /seed, in nanoseconds; see SetSeedTimeout.
+	seedTimeout atomic.Int64
+
 	// reseedLock serializes POST /seed. randomx-service's /seed is exclusive
 	// on the daemon side (it pauses every hash until the cache is rebuilt),
 	// so letting N workers each fire their own identical reseed only stalls
@@ -147,9 +166,11 @@ type knownSeed struct {
 // It expects a server argument, which should be the HTTP interface including the port, but this is optional if
 // the daemon is running on the default port/localhost bindings.
 //
-// The returned verifier's HTTP client carries DefaultRXVerifierTimeout and a
-// connection-pooled transport (see DefaultRXVerifierMaxIdleConnsPerHost); use
-// NewRXVerifierWithTimeout to pick a different bound, or
+// The returned verifier bounds /hash and /info requests with
+// DefaultRXVerifierTimeout and /seed requests with
+// DefaultRXVerifierSeedTimeout, and uses a connection-pooled transport (see
+// DefaultRXVerifierMaxIdleConnsPerHost); use NewRXVerifierWithTimeout to pick
+// a different bound, SetSeedTimeout to change the /seed bound, or
 // NewRXVerifierWithTransport to supply your own transport.
 func NewRXVerifier(server string) *RXVerifier {
 	return NewRXVerifierWithTimeout(server, DefaultRXVerifierTimeout)
@@ -159,6 +180,9 @@ func NewRXVerifier(server string) *RXVerifier {
 // the per-request timeout on the verifier's own HTTP client. A timeout of zero
 // or less falls back to DefaultRXVerifierTimeout -- an unbounded client is
 // never a valid configuration for this type.
+//
+// The timeout bounds /hash and /info. /seed starts out bounded by the larger
+// of timeout and DefaultRXVerifierSeedTimeout; see SetSeedTimeout.
 //
 // The returned verifier's client uses the connection-pooled transport
 // described on DefaultRXVerifierMaxIdleConnsPerHost, never the stdlib default
@@ -193,7 +217,7 @@ func NewRXVerifierWithTransport(server string, timeout time.Duration, transport 
 	if transport == nil {
 		transport = newPooledTransport()
 	}
-	return &RXVerifier{
+	v := &RXVerifier{
 		httpSession: &http.Client{
 			Timeout: timeout,
 			// Explicit transport: a nil Transport here falls back to
@@ -209,6 +233,28 @@ func NewRXVerifierWithTransport(server string, timeout time.Duration, transport 
 		seedSlots:  1,
 		reseedLock: make(chan struct{}, 1),
 	}
+	v.seedTimeout.Store(int64(max(timeout, DefaultRXVerifierSeedTimeout)))
+	return v
+}
+
+// SetSeedTimeout sets how long a POST /seed may take before it is abandoned.
+// A value of zero or less restores DefaultRXVerifierSeedTimeout. It is safe
+// to call concurrently with every other method and applies to requests that
+// start afterwards.
+//
+// The bound is applied as a deadline on the request's context, so a caller's
+// context that ends sooner still ends the request sooner. /hash and /info
+// keep the timeout the verifier was constructed with.
+func (s *RXVerifier) SetSeedTimeout(d time.Duration) {
+	if d <= 0 {
+		d = DefaultRXVerifierSeedTimeout
+	}
+	s.seedTimeout.Store(int64(d))
+}
+
+// SeedTimeout returns the bound on a POST /seed; see SetSeedTimeout.
+func (s *RXVerifier) SeedTimeout() time.Duration {
+	return time.Duration(s.seedTimeout.Load())
 }
 
 // HashSize is the length in bytes of a RandomX hash.
@@ -223,8 +269,10 @@ const maxInfoBody = 64 << 10
 
 // Hash performs an actual round of hashing against a given input, for RandomX, this sends it off to the verifier.
 //
-// Deprecated: use HashWithContext. Hash uses context.Background(), so the
-// call is bounded only by the verifier's http.Client timeout.
+// Deprecated: use HashWithContext. Hash uses context.Background(), so only
+// the verifier's own timeouts bound its requests: the client timeout for
+// /hash and SeedTimeout for a /seed it has to send first. Waiting for another
+// goroutine's /seed to finish has no bound of its own.
 func (s *RXVerifier) Hash(input []byte, seed []byte) ([]byte, error) {
 	return s.HashWithContext(context.Background(), input, seed)
 }
@@ -360,7 +408,8 @@ func (s *RXVerifier) doHash(ctx context.Context, algorithm string, input []byte,
 // NewSeed sets the seed value into the remote daemon and updates the local seed directly.
 //
 // Deprecated: use NewSeedWithContext. NewSeed uses context.Background(), so
-// the call is bounded only by the verifier's http.Client timeout.
+// only SeedTimeout bounds its request. Waiting for another goroutine's /seed
+// to finish has no bound of its own.
 func (s *RXVerifier) NewSeed(input []byte) error {
 	return s.NewSeedWithContext(context.Background(), input)
 }
@@ -419,13 +468,20 @@ func (s *RXVerifier) reseed(ctx context.Context, seed []byte, observedGen uint64
 
 // postSeedWithContext issues the actual POST /seed request and, on success,
 // updates the cached seed. Callers must hold reseedLock.
+//
+// The request is bounded by SeedTimeout rather than the client's Timeout,
+// which is sized for /hash: a dataset build can take far longer.
 func (s *RXVerifier) postSeedWithContext(ctx context.Context, input []byte) error {
+	ctx, cancel := context.WithTimeout(ctx, s.SeedTimeout())
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.uri+"/seed", bytes.NewReader(input))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/x.randomx+bin")
-	resp, err := s.httpSession.Do(req)
+	client := *s.httpSession // same transport and redirect policy
+	client.Timeout = 0       // bounded by ctx instead
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}

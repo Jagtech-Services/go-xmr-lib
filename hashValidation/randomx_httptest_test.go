@@ -229,8 +229,11 @@ func TestClientTimeoutBoundsHangWithoutContext(t *testing.T) {
 		t.Logf("Hash aborted after %v with %v", elapsed, err)
 	})
 
+	// /seed has its own, longer bound (a dataset build can take far longer
+	// than a hash), so it is the seed timeout that has to end this call.
 	t.Run("NewSeed", func(t *testing.T) {
 		v := NewRXVerifierWithTimeout(srv.URL, testTimeout)
+		v.SetSeedTimeout(testTimeout)
 		start := time.Now()
 		err := v.NewSeed([]byte("client-timeout-new-seed"))
 		elapsed := time.Since(start)
