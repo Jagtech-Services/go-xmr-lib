@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -374,7 +375,8 @@ func TestCheckAlgorithmWithSelection(t *testing.T) {
 	}
 }
 
-// The exact body the fork's GET /info produces, before and after seeding.
+// The exact body the fork's GET /info produces: for 1.1.0 before and after
+// seeding, and for 1.2.0 the example of its doc/API.md.
 func TestInfoParsesForkFields(t *testing.T) {
 	bodies := []string{`{
 	"randomx_service": "v1.1.0",
@@ -395,6 +397,29 @@ func TestInfoParsesForkFields(t *testing.T) {
 	"seeds": ["74657374206b657920303031", "74657374206b657920303030"],
 	"seed_slots": 3,
 	"hashes": 12
+}
+`, `{
+	"randomx_service": "v1.2.0",
+	"build": "v1.2.0",
+	"randomx": "v2.0.1-24-g9d3e606",
+	"algorithm": "rx/0",
+	"algorithms": ["rx/0", "rx/2"],
+	"threads": 2,
+	"mode": "full-memory",
+	"flags": 110,
+	"seed": "74657374206b657920303030",
+	"seeds": ["74657374206b657920303030"],
+	"seed_slots": 3,
+	"slots": [
+		{"slot": 0, "state": "ready", "seed": "74657374206b657920303030"},
+		{"slot": 1, "state": "building", "seed": "74657374206b657920303031"},
+		{"slot": 2, "state": "empty", "seed": null}
+	],
+	"builds": 1,
+	"last_build_ms": 15873,
+	"queued_hashes": 0,
+	"abandoned_requests": 0,
+	"hashes": 1
 }
 `}
 	var body atomic.Value
@@ -420,6 +445,70 @@ func TestInfoParsesForkFields(t *testing.T) {
 	}
 	if info.Seed != "74657374206b657920303031" || len(info.Seeds) != 2 || info.Seeds[1] != "74657374206b657920303030" || info.Hashes != 12 {
 		t.Fatalf("seeded info parsed as %+v", info)
+	}
+	// 1.1.0 reports none of the 1.2.0 fields, so they are empty.
+	want := &ValidatorInfo{
+		RandomxService: "v1.1.0",
+		Algorithm:      AlgorithmRX0,
+		Algorithms:     []string{AlgorithmRX0, AlgorithmRX2},
+		Threads:        2,
+		Seed:           "74657374206b657920303031",
+		Seeds:          []string{"74657374206b657920303031", "74657374206b657920303030"},
+		SeedSlots:      3,
+		Hashes:         12,
+	}
+	if !reflect.DeepEqual(info, want) {
+		t.Fatalf("1.1.0 info parsed as\n%+v\nwant\n%+v", info, want)
+	}
+
+	body.Store(bodies[2])
+	info, err = v.InfoWithContext(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = &ValidatorInfo{
+		RandomxService: "v1.2.0",
+		Build:          "v1.2.0",
+		RandomX:        "v2.0.1-24-g9d3e606",
+		Algorithm:      AlgorithmRX0,
+		Algorithms:     []string{AlgorithmRX0, AlgorithmRX2},
+		Threads:        2,
+		Mode:           ModeFullMemory,
+		Flags:          110,
+		Seed:           "74657374206b657920303030",
+		Seeds:          []string{"74657374206b657920303030"},
+		SeedSlots:      3,
+		Slots: []SlotInfo{
+			{Slot: 0, State: SlotReady, Seed: "74657374206b657920303030"},
+			{Slot: 1, State: SlotBuilding, Seed: "74657374206b657920303031"},
+			{Slot: 2, State: SlotEmpty},
+		},
+		Builds:            1,
+		LastBuildMs:       15873,
+		QueuedHashes:      0,
+		AbandonedRequests: 0,
+		Hashes:            1,
+	}
+	if !reflect.DeepEqual(info, want) {
+		t.Fatalf("1.2.0 info parsed as\n%+v\nwant\n%+v", info, want)
+	}
+
+	// The example has both of its last counters at 0. The same body from a
+	// daemon in light mode that has hashes waiting and has dropped some.
+	busy := strings.NewReplacer(
+		`"mode": "full-memory"`, `"mode": "light"`,
+		`"flags": 110`, `"flags": 10`,
+		`"queued_hashes": 0`, `"queued_hashes": 7`,
+		`"abandoned_requests": 0`, `"abandoned_requests": 3`,
+	).Replace(bodies[2])
+	body.Store(busy)
+	info, err = v.InfoWithContext(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want.Mode, want.Flags, want.QueuedHashes, want.AbandonedRequests = ModeLight, 10, 7, 3
+	if !reflect.DeepEqual(info, want) {
+		t.Fatalf("busy 1.2.0 info parsed as\n%+v\nwant\n%+v", info, want)
 	}
 }
 

@@ -119,6 +119,20 @@ hash, err := v.HashWithContext(ctx, hashingBlob, seed) // seed: the 32 bytes of 
   rolling back to a build without the header from a daemon that defaulted
   to rx/2: every default-mode hash then fails until `SetAlgorithm("")` is
   called or the process restarts.
+- `InfoWithContext` returns what the daemon reports about itself in
+  `GET /info`. From 1.2.0 the fork adds what a pool wants to watch:
+  `Mode` (`ModeFullMemory`, or `ModeLight` when it runs or fell back to
+  cache-only hashing, which is several times slower), `Slots` (every seed
+  slot with its state and seed), `Builds` and `LastBuildMs` (seed loads done
+  and how long the last one took), `QueuedHashes` (requests waiting for a
+  hash worker), `AbandonedRequests` (requests dropped because their client
+  had gone away), `Flags`, `Build` and `RandomX`. For a daemon that does not
+  report them (upstream, and the fork up to 1.1.0) these fields are empty;
+  `Build` is never empty for one that does. Leave more than 5 seconds
+  between polls of a randomx-service up to 1.1.0: the verifier keeps its
+  connection open, and such a daemon closes it only after 5 seconds without
+  a request and loads no seed while another connection is open (see
+  [Pre-warming the next seed](#pre-warming-the-next-seed)).
 - Connections are kept alive and reused. randomx-service closes one that has
   had no request for 5 seconds, and a request can be sent on it at that very
   moment. The verifier marks `/hash` and `/seed` as safe to repeat (both
