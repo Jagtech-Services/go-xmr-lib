@@ -119,6 +119,12 @@ hash, err := v.HashWithContext(ctx, hashingBlob, seed) // seed: the 32 bytes of 
   rolling back to a build without the header from a daemon that defaulted
   to rx/2: every default-mode hash then fails until `SetAlgorithm("")` is
   called or the process restarts.
+- Connections are kept alive and reused. randomx-service closes one that has
+  had no request for 5 seconds, and a request can be sent on it at that very
+  moment. The verifier marks `/hash` and `/seed` as safe to repeat (both
+  are; nothing extra is sent), so `net/http` sends such a request again on
+  another connection instead of failing it. This is done per request, so it
+  also holds for an `*http.Transport` passed to `NewRXVerifierWithTransport`.
 - The verifier does not follow HTTP redirects; a 3xx is an `ErrInvalidResponse`.
 
 ### Across the RandomX v2 fork
@@ -333,6 +339,11 @@ Behaviour changes:
     restarts; rolling back to a build without the header does not, unless
     the daemon defaulted to rx/2.
   - Redirects are not followed.
+  - A `/hash` or `/seed` request sent on a kept-alive connection just as
+    randomx-service closes it (after 5 idle seconds) is sent again on
+    another connection. 1.1.x returned the transport's error (`EOF`). A
+    test server that closes a used connection without answering therefore
+    gets the request twice.
   - `Hash`, `NewSeed` and `Info` are deprecated in favour of their
     `WithContext` forms; they still work.
 - `support`
