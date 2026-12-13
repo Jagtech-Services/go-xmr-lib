@@ -46,6 +46,29 @@ template with `ErrUnsupportedBlock` rather than produce a wrong hashing blob.
 byte-swap of the number Monero reports; see its doc comment before setting it
 from a number.
 
+## Addresses
+
+```go
+ok, err := support.IsValidMainnet(address) // also IsValidTestnet and IsValidStagenet
+```
+
+- `true, nil`: a standard address, subaddress or integrated address of that
+  network, with two public keys Monero accepts.
+- `false, nil`: a well-formed address, but of another network; try the next
+  check.
+- `false` and an error: not an address (text that is not Monero base58,
+  `ErrInvalidAddressLength` for one that is too short, `ErrInvalidChecksum`),
+  or `ErrInvalidAddressKey` for an address of that network that Monero
+  refuses because of its keys.
+
+Both the spend key and the view key must be the canonical encoding of a point
+on the curve, must not be the identity, and must be in the prime-order
+subgroup. Those are the rules of monerod and monero-wallet-rpc from v0.18.5.3
+(older versions apply only the first). monerod refuses a block template for
+an address that breaks them, and monero-wallet-rpc refuses a whole transfer if
+one destination does, so reject such an address when a miner or an operator
+enters it. `ValidateAddress` applies the same rules for a prefix you pass.
+
 ## RandomX verification
 
 ```go
@@ -324,6 +347,13 @@ Behaviour changes:
     integrated lengths. `IsValidMainnet` no longer accepts prefix 0x11,
     `IsValidTestnet` accepts integrated addresses, and `IsValidStagenet` is
     new. Short input returns an error instead of panicking.
+  - Address validation checks both public keys as Monero does (see
+    [Addresses](#addresses)). An address with a key Monero refuses returns
+    `false` and `ErrInvalidAddressKey`; 1.1.x accepted it. That includes
+    test fixtures made of arbitrary bytes under a valid prefix and checksum:
+    replace them with addresses from a wallet. The check needs
+    `filippo.io/edwards25519` (v1.1.1 or later), a new dependency of this
+    module.
 - `daemon`
   - Parameters are sent as a JSON object; 1.1.x sent a JSON string that
     monerod did not read as parameters.

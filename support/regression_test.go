@@ -6,6 +6,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/Jagtech-Services/go-xmr-lib/internal/addrtest"
 	"github.com/Jagtech-Services/go-xmr-lib/support/base58"
 	"github.com/Jagtech-Services/go-xmr-lib/support/crypto"
 	"github.com/Jagtech-Services/go-xmr-lib/support/serialization"
@@ -205,9 +206,18 @@ const (
 	subAddr  = "87i7kA61fNvMboXiYWHVygPAggKJPETFqLXXcdH4mQTrECvrTxZMtt6e6owj1k8jUVjNR11eBuBMWHFBtxAwEVcm9dcSUxr"
 )
 
-// makeAddr builds a checksummed address with the given prefix and body length.
+// makeAddr builds a checksummed address with the given prefix and body
+// length. The body starts with the two public keys of mainAddr, as far as
+// they fit, so that an address with a known prefix and the right length is
+// one Monero accepts.
 func makeAddr(t testing.TB, prefix byte, bodyLen int) string {
-	raw := append([]byte{prefix}, bytes.Repeat([]byte{0x42}, bodyLen-4)...)
+	t.Helper()
+	spend, view, err := addrtest.Keys(mainAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := append(append(bytes.Clone(spend), view...), bytes.Repeat([]byte{0x42}, bodyLen)...)
+	raw := append([]byte{prefix}, body[:bodyLen-4]...)
 	sum := crypto.KeccakOneShot(raw)
 	s, err := base58.EncodeToString(append(raw, sum[:4]...))
 	if err != nil {
@@ -273,10 +283,51 @@ func FuzzValidateAddress(f *testing.F) {
 	for _, a := range []string{"", "11", "44", mainAddr, subAddr} {
 		f.Add(a, []byte{0x12})
 	}
+	for _, v := range addrtest.ValidAddresses {
+		f.Add(v.Address, []byte{v.Prefix})
+	}
+	bad, err := addrtest.BadKeys()
+	if err != nil {
+		f.Fatal(err)
+	}
+	spend, view, err := addrtest.Keys(mainAddr)
+	if err != nil {
+		f.Fatal(err)
+	}
+	for _, b := range bad {
+		for _, keys := range [][2][]byte{{b.Key, view}, {spend, b.Key}} {
+			a, err := addrtest.Encode(MainnetStandardPrefix, keys[0], keys[1], nil)
+			if err != nil {
+				f.Fatal(err)
+			}
+			f.Add(a, []byte{MainnetStandardPrefix})
+		}
+	}
 	f.Fuzz(func(t *testing.T, address string, tag []byte) {
-		_, _ = ValidateAddress(address, tag)
-		_, _ = IsValidMainnet(address)
-		_, _ = IsValidTestnet(address)
-		_, _ = IsValidStagenet(address)
+		// Nothing panics, an accepted address comes without an error, and
+		// both of its keys are keys Monero accepts.
+		accepted := func(what string, ok bool, err error, prefixLen int) {
+			if !ok {
+				return
+			}
+			if err != nil {
+				t.Fatalf("%s accepted %q with error %v", what, address, err)
+			}
+			raw, err := base58.DecodeFromString(address)
+			if err != nil || len(raw) < prefixLen+64 {
+				t.Fatalf("%s accepted %q, which does not decode to a prefix and two keys (%d bytes, %v)", what, address, len(raw), err)
+			}
+			if spend, view := raw[prefixLen:prefixLen+32], raw[prefixLen+32:prefixLen+64]; !acceptable(t, spend) || !acceptable(t, view) {
+				t.Fatalf("%s accepted %q with spend key %x and view key %x", what, address, spend, view)
+			}
+		}
+		ok, err := ValidateAddress(address, tag)
+		accepted("ValidateAddress", ok, err, len(tag))
+		ok, err = IsValidMainnet(address)
+		accepted("IsValidMainnet", ok, err, 1)
+		ok, err = IsValidTestnet(address)
+		accepted("IsValidTestnet", ok, err, 1)
+		ok, err = IsValidStagenet(address)
+		accepted("IsValidStagenet", ok, err, 1)
 	})
 }
