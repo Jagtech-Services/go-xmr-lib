@@ -3,6 +3,7 @@ package wallet
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"os"
 	"time"
@@ -68,9 +69,22 @@ func (c *Client) call(ctx context.Context, method string, params any, out any) e
 // error, and retrying blindly can pay twice. Every failure is reported as
 // ambiguous unless it is known that the wallet did not relay: the request was
 // never sent, the connection could not be established, the wallet answered
-// with a JSON-RPC error (an *RPCError, e.g. insufficient funds), or it answered
-// with a 4xx status. A 5xx status, a timeout, a dropped connection and an
-// unreadable response are all ambiguous.
+// with a 4xx status, or it answered with one of the JSON-RPC error codes that
+// monero-wallet-rpc only raises before it hands the transaction to the daemon
+// (for example -17, not enough money; the full list and its source are on
+// transferRefusedCodes in errors.go). Any other JSON-RPC error is ambiguous:
+// -38 (no connection to daemon), -4 (generic transfer error) and -1 (unknown
+// error) can all be raised after the signed transaction was sent to monerod.
+// A 5xx status, a timeout, a dropped connection and an unreadable response are
+// ambiguous too.
+//
+// A JSON-RPC error is returned as an *RPCError, wrapped in
+// ErrAmbiguousBroadcast when it is ambiguous; errors.As finds the *RPCError
+// (and its code) either way, and the receipt's Error field is filled in.
+//
+// The classification assumes the HTTP client's transport never retries a
+// POST by itself: a retrying RoundTripper can turn a request that was
+// delivered into a final dial error, which is reported as not relayed.
 //
 // To reconcile an ambiguous outcome, look for the transfer with GetTransfers
 // (Out, Pending and Pool set, optionally bounded with MinHeight) and match on
@@ -79,8 +93,9 @@ func (c *Client) call(ctx context.Context, method string, params any, out any) e
 func (c *Client) SendXMR(ctx context.Context, inXfer XMRWalletTransfer) (XMRTransferReceipt, error) {
 	receipt := XMRTransferReceipt{}
 	if err := c.call(ctx, "transfer", inXfer, &receipt); err != nil {
-		if _, rejected := err.(*RPCError); rejected {
-			return receipt, err
+		var rpcErr *RPCError
+		if errors.As(err, &rpcErr) {
+			return receipt, classifyTransferError(err)
 		}
 		return XMRTransferReceipt{}, classifyTransferError(err)
 	}
