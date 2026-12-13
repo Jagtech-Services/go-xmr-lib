@@ -270,7 +270,7 @@ func TestPooledCeilingCoversRealWorkerPools(t *testing.T) {
 			DefaultRXVerifierMaxIdleConnsPerHost, largestDeployedWorkerPool)
 	}
 	if got := DefaultRXVerifierMaxIdleConnsPerHost / largestDeployedWorkerPool; got < 4 {
-		t.Fatalf("DefaultRXVerifierMaxIdleConnsPerHost = %d is only %dx the largest deployed worker pool (%d); want >= 4x headroom for explicit -randomx-workers overrides",
+		t.Fatalf("DefaultRXVerifierMaxIdleConnsPerHost = %d is only %dx the largest deployed worker pool (%d); want >= 4x headroom for worker pools sized above NumCPU",
 			DefaultRXVerifierMaxIdleConnsPerHost, got, largestDeployedWorkerPool)
 	}
 	// Finite, not "effectively unlimited": an unbounded idle pool is an
