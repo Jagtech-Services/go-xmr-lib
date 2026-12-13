@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -8,10 +9,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/Jagtech-Services/go-xmr-lib/support"
+	"github.com/Jagtech-Services/go-xmr-lib/support/serialization"
 )
 
 // mock answers every call with body and records the decoded request.
@@ -164,8 +167,73 @@ func TestGetBlockTemplate(t *testing.T) {
 
 	// A blob that does not parse is reported as such, not as a zero template.
 	m = newMock(t, strings.Replace(body, "BLOB", "00", 1))
-	if _, err := m.GetBlockTemplate(context.Background(), "4a", 60); !errors.Is(err, support.ErrBlobTruncated) {
+	bt, err = m.GetBlockTemplate(context.Background(), "4a", 60)
+	if !errors.Is(err, support.ErrBlobTruncated) {
 		t.Fatalf("malformed blob: err = %v, want ErrBlobTruncated", err)
+	}
+	if !reflect.DeepEqual(bt, BlockTemplate{}) {
+		t.Fatalf("malformed blob: template = %+v, want the zero value", bt)
+	}
+}
+
+// v17Blob is a Monero v17 template in the layout of seraphis-migration
+// v0.19.0.0-beta.3.1: a Carrot miner output (tag 0x01, 32-byte key, 3-byte
+// view tag, 16-byte encrypted anchor) and the FCMP++ tree layer count and
+// root after the transaction hashes. support.TestV17TemplateIsUnsupported
+// covers the layouts in detail.
+func v17Blob() string {
+	var s []byte
+	s = append(s, 17, 17)
+	s = serialization.WriteUint(s, 1800000000)
+	s = append(s, bytes.Repeat([]byte{0xaa}, 32)...)
+	s = append(s, 0, 0, 0, 0)                  // nonce
+	s = append(s, 2)                           // tx version
+	s = serialization.WriteUint(s, 3700000+60) // unlock time
+	s = append(s, 1, 0xff)                     // one coinbase input
+	s = serialization.WriteUint(s, 3700000)    // height
+	s = append(s, 1)                           // one output
+	s = serialization.WriteUint(s, 600000000000)
+	s = append(s, 0x01) // txout_to_carrot_v1
+	s = append(s, bytes.Repeat([]byte{0xbb}, 32)...)
+	s = append(s, 1, 2, 3)
+	s = append(s, bytes.Repeat([]byte{0xdd}, 16)...)
+	extra := append([]byte{1}, bytes.Repeat([]byte{0xcc}, 32)...)
+	extra = append(extra, 2, 8)
+	extra = append(extra, make([]byte, 8)...)
+	s = serialization.WriteUint(s, uint64(len(extra)))
+	s = append(s, extra...)
+	s = append(s, 0) // RingCT type null
+	s = append(s, 0) // no transactions
+	s = append(s, 5) // fcmp_pp_n_tree_layers
+	s = append(s, bytes.Repeat([]byte{0xee}, 32)...)
+	return hex.EncodeToString(s)
+}
+
+// support cannot parse a v17 template yet. GetBlockTemplate still returns
+// what the daemon sent, so that a caller can read the seeds (to pre-warm
+// next_seed_hash) and the major version, and parse the blob elsewhere.
+func TestGetBlockTemplateUnsupportedBlobKeepsDaemonFields(t *testing.T) {
+	blob := v17Blob()
+	seedHash := strings.Repeat("1", 64)
+	nextSeedHash := strings.Repeat("2", 64)
+	m := newMock(t, `{"id":"0","jsonrpc":"2.0","result":{"status":"OK","blocktemplate_blob":"`+blob+`",
+		"blockhashing_blob":"00","difficulty":360000000000,"height":3700000,"reserved_offset":130,
+		"seed_hash":"`+seedHash+`","next_seed_hash":"`+nextSeedHash+`","seed_height":3698688}}`)
+	bt, err := m.GetBlockTemplate(context.Background(), "4a", 60)
+	if !errors.Is(err, support.ErrUnsupportedBlock) {
+		t.Fatalf("err = %v, want ErrUnsupportedBlock", err)
+	}
+	if bt.RawTemplate != blob || bt.SeedHash != seedHash || bt.NextSeedHash != nextSeedHash ||
+		bt.SeedHeight != 3698688 || bt.Height != 3700000 || bt.Difficulty != 360000000000 ||
+		bt.ReservedOffset != 130 || bt.RawResponse.Result.BlocktemplateBlob != blob {
+		t.Fatalf("template = %+v, want the daemon's fields", bt)
+	}
+	if !reflect.DeepEqual(bt.Template, serialization.Block{}) {
+		t.Fatalf("Template = %+v, want the zero value", bt.Template)
+	}
+	// The major version is the blob's first varint.
+	if !strings.HasPrefix(bt.RawTemplate, "11") {
+		t.Fatalf("blob starts with %q, want major version 17", bt.RawTemplate[:2])
 	}
 }
 

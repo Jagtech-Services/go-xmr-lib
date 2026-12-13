@@ -12,6 +12,7 @@ import (
 	"github.com/Jagtech-Services/go-xmr-lib/internal/httpclient"
 	"github.com/Jagtech-Services/go-xmr-lib/internal/jsonrpc"
 	"github.com/Jagtech-Services/go-xmr-lib/support"
+	"github.com/Jagtech-Services/go-xmr-lib/support/serialization"
 )
 
 // DaemonHTTPClient is the *http.Client used by the package-level functions and
@@ -109,6 +110,15 @@ func (c *Client) GetLastBlockHeader(ctx context.Context) (BlockHeader, error) {
 
 // GetBlockTemplate calls get_block_template for a template paying address,
 // with reserve bytes of extra nonce, and parses the returned blob.
+//
+// If the blob uses a layout package support cannot parse, the error wraps
+// support.ErrUnsupportedBlock and the returned BlockTemplate still carries
+// everything the daemon sent (RawTemplate, SeedHash, NextSeedHash, Height,
+// Difficulty, ...) except Template, which is the zero value. That is the case
+// for every Monero v17 (FCMP++ and Carrot) template, so from that hard fork
+// on the caller can still read the seeds and hand RawTemplate to a parser
+// that understands it. On any other error the BlockTemplate is the zero
+// value.
 func (c *Client) GetBlockTemplate(ctx context.Context, address string, reserve int) (BlockTemplate, error) {
 	const method = "get_block_template"
 	resp := BlockTemplateResponse{}
@@ -130,7 +140,12 @@ func (c *Client) GetBlockTemplate(ctx context.Context, address string, reserve i
 		RawResponse:    resp,
 	}
 	if bt.Template, err = support.ParseBlockFromTemplateBlob(resp.Result.BlocktemplateBlob); err != nil {
-		return BlockTemplate{}, fmt.Errorf("xmr daemon rpc: %s: parsing blocktemplate_blob: %w", method, err)
+		err = fmt.Errorf("xmr daemon rpc: %s: parsing blocktemplate_blob: %w", method, err)
+		if errors.Is(err, support.ErrUnsupportedBlock) {
+			bt.Template = serialization.Block{}
+			return bt, err
+		}
+		return BlockTemplate{}, err
 	}
 	return bt, nil
 }

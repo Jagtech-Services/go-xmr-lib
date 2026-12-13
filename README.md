@@ -137,7 +137,10 @@ if majorVersion >= rxV2MajorVersion {
   from. `support` cannot parse a v17 template yet (see
   [Block templates](#block-templates)), so take it from the template blob
   itself: the blob starts with the major version as a varint, which is a
-  single byte for every version below 128.
+  single byte for every version below 128. For a v17 template
+  `daemon.GetBlockTemplate` returns an error wrapping
+  `support.ErrUnsupportedBlock`, with `Template` empty but `RawTemplate`,
+  `SeedHash` and `NextSeedHash` filled in.
 - The v17 rules come from PR #10038, and Monero's fcmp++-stage beta
   (v0.19.0.0-beta.3.1) implements the same. The PR was still open in
   December 2026, and the rules may change before it merges.
@@ -151,6 +154,10 @@ knows it), so that the daemon holds the current and the next seed when the
 epoch changes:
 
 ```go
+tmpl, err := d.GetBlockTemplate(ctx, address, 60)
+if err != nil && !errors.Is(err, support.ErrUnsupportedBlock) { /* no template */ }
+// From v17 err wraps support.ErrUnsupportedBlock: tmpl.Template is empty,
+// but the seeds and RawTemplate are there.
 if tmpl.NextSeedHash != "" {
 	next, err := hex.DecodeString(tmpl.NextSeedHash)
 	if err == nil {
@@ -191,6 +198,12 @@ JSON-RPC errors come back as `*RPCError` (with the code), non-2xx responses as
 / `MONERO_WALLET` environment variable. `DaemonHTTPClient` and
 `WalletHTTPClient`, the default clients, do not follow HTTP redirects; a
 client you set in `HTTPClient` is used as given.
+
+`GetBlockTemplate` parses the blob with `support`, so it returns an error
+wrapping `support.ErrUnsupportedBlock` for every v17 template until `support`
+implements that layout. The returned `BlockTemplate` then still carries what
+the daemon sent (`RawTemplate`, `SeedHash`, `NextSeedHash`, `Height`,
+`Difficulty`, ...), with `Template` empty. On any other error it is empty.
 
 `SendXMR` moves money. If `errors.Is(err, wallet.ErrAmbiguousBroadcast)`, the
 transfer may have gone out: reconcile with `GetTransfers` (match destination
@@ -276,6 +289,10 @@ Behaviour changes:
     monerod did not read as parameters.
   - A JSON-RPC error answer returns `*RPCError`, and a status other than
     "OK" returns `ErrStatus`; 1.1.x returned zero values and a nil error.
+  - `GetBlockTemplate` returns an error wrapping `ErrBlobTruncated` or
+    `ErrUnsupportedBlock` for a blob `support` refuses. With
+    `ErrUnsupportedBlock` (every v17 template) the returned template keeps
+    the daemon's fields and only `Template` is empty.
   - `DaemonHTTPClient` does not follow redirects.
 - `wallet`
   - `SendXMR` reports every failure as `ErrAmbiguousBroadcast` unless it is
