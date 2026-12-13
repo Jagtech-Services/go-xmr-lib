@@ -10,6 +10,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/Jagtech-Services/go-xmr-lib/internal/httpclient"
 	"github.com/Jagtech-Services/go-xmr-lib/internal/jsonrpc"
 )
 
@@ -22,7 +23,12 @@ import (
 // can legitimately take a while to build/sign/relay a transaction, and an overly
 // aggressive client timeout would make ErrAmbiguousBroadcast outcomes (see errors.go)
 // far more common than they need to be.
-var WalletHTTPClient = &http.Client{Timeout: 30 * time.Second}
+//
+// It does not follow redirects: monero-wallet-rpc never sends one, so a 3xx
+// comes from something in between and is returned as an *HTTPError. A
+// replacement should keep that (set CheckRedirect to return
+// http.ErrUseLastResponse); SendXMR refuses redirects whatever client it uses.
+var WalletHTTPClient = &http.Client{Timeout: 30 * time.Second, CheckRedirect: httpclient.RefuseRedirects}
 
 // RPCError is a JSON-RPC error object returned by monero-wallet-rpc, for
 // example for insufficient funds. Its Error() is the wallet's message;
@@ -40,7 +46,15 @@ var ErrNoEndpoint = jsonrpc.ErrNoEndpoint
 type Client struct {
 	// URL is the JSON-RPC endpoint, e.g. "http://127.0.0.1:18083/json_rpc".
 	URL string
-	// HTTPClient is the client to use; nil means WalletHTTPClient.
+	// HTTPClient is the client to use; nil means WalletHTTPClient. It is
+	// never modified. SendXMR makes its request with a shallow copy that
+	// refuses redirects, so a transfer is never replayed to another host.
+	// Every other call uses the client as given, so its redirect policy
+	// applies: Go's default follows up to 10 redirects, re-sending the call
+	// (307, 308) to whatever host a redirect names or turning it into a GET
+	// (301, 302, 303). monero-wallet-rpc never redirects; set CheckRedirect
+	// to return http.ErrUseLastResponse, as WalletHTTPClient does, to get any
+	// 3xx back as an *HTTPError instead.
 	HTTPClient *http.Client
 }
 
@@ -55,12 +69,15 @@ func envClient() *Client {
 	return &Client{URL: os.Getenv("MONERO_WALLET")}
 }
 
-func (c *Client) call(ctx context.Context, method string, params any, out any) error {
-	hc := c.HTTPClient
-	if hc == nil {
-		hc = WalletHTTPClient
+func (c *Client) httpClient() *http.Client {
+	if c.HTTPClient != nil {
+		return c.HTTPClient
 	}
-	return jsonrpc.Call(ctx, hc, "xmr wallet rpc", c.URL, method, params, out)
+	return WalletHTTPClient
+}
+
+func (c *Client) call(ctx context.Context, method string, params any, out any) error {
+	return jsonrpc.Call(ctx, c.httpClient(), "xmr wallet rpc", c.URL, method, params, out)
 }
 
 // SendXMR calls monero-wallet-rpc's "transfer" method to move funds out of the
@@ -105,7 +122,11 @@ func (c *Client) call(ctx context.Context, method string, params any, out any) e
 // monero-wallet-rpc rejects any transfer that sets one.
 func (c *Client) SendXMR(ctx context.Context, inXfer XMRWalletTransfer) (XMRTransferReceipt, error) {
 	receipt := XMRTransferReceipt{}
-	if err := c.call(ctx, "transfer", inXfer, &receipt); err != nil {
+	// A redirect would replay the transfer to another host (307, 308) or
+	// read a GET's answer as its result (301, 302, 303). Refuse it, without
+	// touching the caller's client; the 3xx then counts as ambiguous.
+	hc := httpclient.WithoutRedirects(c.httpClient())
+	if err := jsonrpc.Call(ctx, hc, "xmr wallet rpc", c.URL, "transfer", inXfer, &receipt); err != nil {
 		var rpcErr *RPCError
 		if errors.As(err, &rpcErr) {
 			return receipt, classifyTransferError(err)

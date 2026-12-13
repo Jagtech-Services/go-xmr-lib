@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Jagtech-Services/go-xmr-lib/internal/httpclient"
 )
 
 // DefaultRXVerifierTimeout bounds every HTTP request an RXVerifier issues.
@@ -177,6 +179,10 @@ func NewRXVerifierWithTimeout(server string, timeout time.Duration) *RXVerifier 
 // clone http.DefaultTransport and raise MaxIdleConnsPerHost/MaxIdleConns
 // rather than starting from a zero-value transport, and must not leave those
 // at the stdlib defaults (2 and 100) for a high-concurrency validation pool.
+//
+// The verifier's client never follows redirects, whatever the transport:
+// randomx-service does not send them, so a 3xx is returned as a *StatusError
+// wrapping ErrInvalidResponse.
 func NewRXVerifierWithTransport(server string, timeout time.Duration, transport http.RoundTripper) *RXVerifier {
 	if len(server) == 0 {
 		server = "http://127.0.0.1:39093"
@@ -194,6 +200,10 @@ func NewRXVerifierWithTransport(server string, timeout time.Duration, transport 
 			// http.DefaultTransport and its MaxIdleConnsPerHost of 2, which
 			// throttled concurrent validation to connection-churn speed.
 			Transport: transport,
+			// randomx-service never redirects. Following one would re-send
+			// the input and its RandomX-Seed and RandomX-Algorithm headers to
+			// another host and take that host's answer as the hash.
+			CheckRedirect: httpclient.RefuseRedirects,
 		},
 		uri:        strings.TrimRight(server, "/"),
 		seedSlots:  1,
