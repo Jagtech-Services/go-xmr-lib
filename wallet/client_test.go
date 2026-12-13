@@ -23,6 +23,12 @@ func bodyServer(t *testing.T, body string) *Client {
 
 var oneTransfer = XMRWalletTransfer{Destinations: []XMRPayment{{Amount: 1, Address: "a"}}}
 
+// Well-formed transaction hashes for mock responses.
+const (
+	txHashA = "aa00000000000000000000000000000000000000000000000000000000000001"
+	txHashB = "bb00000000000000000000000000000000000000000000000000000000000002"
+)
+
 // Once the wallet has the request, anything short of a readable answer leaves
 // the outcome unknown.
 func TestSendXMR_UnreadableResponseIsAmbiguous(t *testing.T) {
@@ -175,11 +181,11 @@ func TestSaveWalletStateReportsRPCError(t *testing.T) {
 // Two clients in one process reach two wallets; the environment is not consulted.
 func TestClientsAreIndependentOfEnvironment(t *testing.T) {
 	t.Setenv("MONERO_WALLET", "http://127.0.0.1:1")
-	a := bodyServer(t, `{"id":"0","jsonrpc":"2.0","result":{"tx_hash":"aa"}}`)
-	b := bodyServer(t, `{"id":"0","jsonrpc":"2.0","result":{"tx_hash":"bb"}}`)
+	a := bodyServer(t, `{"id":"0","jsonrpc":"2.0","result":{"tx_hash":"`+txHashA+`"}}`)
+	b := bodyServer(t, `{"id":"0","jsonrpc":"2.0","result":{"tx_hash":"`+txHashB+`"}}`)
 	ra, errA := a.SendXMR(context.Background(), oneTransfer)
 	rb, errB := b.SendXMR(context.Background(), oneTransfer)
-	if errA != nil || errB != nil || ra.Result.TxHash != "aa" || rb.Result.TxHash != "bb" {
+	if errA != nil || errB != nil || ra.Result.TxHash != txHashA || rb.Result.TxHash != txHashB {
 		t.Fatalf("got %q/%v and %q/%v", ra.Result.TxHash, errA, rb.Result.TxHash, errB)
 	}
 }
@@ -192,7 +198,7 @@ func TestAmountsAreUnsigned(t *testing.T) {
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&seen)
-		_, _ = io.WriteString(w, `{"id":"0","jsonrpc":"2.0","result":{"amount":9223372036854775813,"fee":1,"tx_hash":"aa"}}`)
+		_, _ = io.WriteString(w, `{"id":"0","jsonrpc":"2.0","result":{"amount":9223372036854775813,"fee":1,"tx_hash":"`+txHashA+`"}}`)
 	}))
 	defer srv.Close()
 	receipt, err := NewClient(srv.URL).SendXMR(context.Background(), XMRWalletTransfer{Destinations: []XMRPayment{{Amount: big, Address: "a"}}})
@@ -201,5 +207,55 @@ func TestAmountsAreUnsigned(t *testing.T) {
 	}
 	if seen.Params.Destinations[0].Amount != big || receipt.Result.Amount != big {
 		t.Fatalf("sent %d, received %d, want %d", seen.Params.Destinations[0].Amount, receipt.Result.Amount, big)
+	}
+}
+
+// A success response only counts as a payment if it names the transaction.
+// A watch-only wallet (unsigned_txset, and tx_hash still filled in) or a
+// multisig wallet (multisig_txset, no tx_hash) relayed nothing, which is
+// definitive. A result with no usable hash says nothing about what happened.
+func TestSendXMR_ResultWithoutRelayedTx(t *testing.T) {
+	cases := []struct {
+		name          string
+		result        string
+		wantNotRelay  bool
+		wantAmbiguous bool
+	}{
+		{"result null", `null`, false, true},
+		{"result empty", `{}`, false, true},
+		{"empty tx_hash", `{"tx_hash":"","amount":1,"fee":1}`, false, true},
+		{"short tx_hash", `{"tx_hash":"aa"}`, false, true},
+		{"tx_hash not hex", `{"tx_hash":"zz00000000000000000000000000000000000000000000000000000000000001"}`, false, true},
+		{"empty txsets", `{"tx_hash":"","unsigned_txset":"","multisig_txset":""}`, false, true},
+		{"watch-only wallet", `{"tx_hash":"` + txHashA + `","unsigned_txset":"4d6f6e65726f20756e7369676e6564207478207365740a"}`, true, false},
+		{"multisig wallet", `{"tx_hash":"","multisig_txset":"4d6f6e65726f206d756c74697369670a"}`, true, false},
+	}
+	for _, tc := range cases {
+		receipt, err := bodyServer(t, `{"id":"0","jsonrpc":"2.0","result":`+tc.result+`}`).SendXMR(context.Background(), oneTransfer)
+		if err == nil {
+			t.Errorf("%s: err = nil, want an error", tc.name)
+			continue
+		}
+		if got := errors.Is(err, ErrNotRelayed); got != tc.wantNotRelay {
+			t.Errorf("%s: errors.Is(err, ErrNotRelayed) = %v, want %v (err = %v)", tc.name, got, tc.wantNotRelay, err)
+		}
+		if got := errors.Is(err, ErrAmbiguousBroadcast); got != tc.wantAmbiguous {
+			t.Errorf("%s: ambiguous = %v, want %v (err = %v)", tc.name, got, tc.wantAmbiguous, err)
+		}
+		if tc.wantAmbiguous && !errors.Is(err, ErrNoTxHash) {
+			t.Errorf("%s: err = %v, want it to wrap ErrNoTxHash", tc.name, err)
+		}
+		if tc.wantNotRelay && receipt.Result.UnsignedTxset == nil && receipt.Result.MultisigTxset == nil {
+			t.Errorf("%s: the receipt lost the transaction set", tc.name)
+		}
+	}
+
+	// A hot wallet asked not to relay still reports the hash it built.
+	noRelay := true
+	transfer := oneTransfer
+	transfer.DoNotRelay = &noRelay
+	receipt, err := bodyServer(t, `{"id":"0","jsonrpc":"2.0","result":{"tx_hash":"`+txHashA+`","unsigned_txset":"","multisig_txset":""}}`).SendXMR(context.Background(), transfer)
+	if err != nil || receipt.Result.TxHash != txHashA {
+		t.Fatalf("do_not_relay on a hot wallet: tx_hash %q err %v, want %s and no error", receipt.Result.TxHash, err, txHashA)
 	}
 }

@@ -3,7 +3,9 @@ package wallet
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"time"
@@ -89,6 +91,14 @@ func (c *Client) call(ctx context.Context, method string, params any, out any) e
 // POST by itself: a retrying RoundTripper can turn a request that was
 // delivered into a final dial error, which is reported as not relayed.
 //
+// A successful call returns nil only if the wallet reports a transaction hash
+// and did not hand back a transaction set to sign. If it answers with an
+// unsigned_txset (watch-only wallet) or a multisig_txset (multisig wallet),
+// nothing was broadcast and SendXMR returns ErrNotRelayed, with the set in the
+// receipt; with DoNotRelay set on such a wallet that is the expected outcome.
+// A success response without a transaction hash is ambiguous (ErrNoTxHash
+// wrapped in ErrAmbiguousBroadcast).
+//
 // To reconcile an ambiguous outcome, look for the transfer with GetTransfers
 // (Out, Pending and Pool set, optionally bounded with MinHeight) and match on
 // destination address and amount. Do not rely on PaymentID for this: current
@@ -102,7 +112,38 @@ func (c *Client) SendXMR(ctx context.Context, inXfer XMRWalletTransfer) (XMRTran
 		}
 		return XMRTransferReceipt{}, classifyTransferError(err)
 	}
-	return receipt, nil
+	return receipt, checkTransferResult(receipt)
+}
+
+// checkTransferResult turns a successful "transfer" response that does not
+// describe a relayed transaction into an error.
+//
+// monero-wallet-rpc's fill_response (v0.18.5.4 and v0.19.0.0-beta.3.1) does
+// not call commit_tx for a watch-only wallet, which answers with an
+// unsigned_txset (and still fills tx_hash), or for a multisig wallet, which
+// answers with a multisig_txset and no tx_hash. Either way nothing was
+// broadcast, which is definitive. A response without a well-formed
+// transaction hash and without either set, such as "result":null or
+// "result":{} from something that is not wallet-rpc, says nothing about what
+// happened, so it is ambiguous.
+func checkTransferResult(receipt XMRTransferReceipt) error {
+	r := receipt.Result
+	if nonEmpty(r.UnsignedTxset) || nonEmpty(r.MultisigTxset) {
+		return ErrNotRelayed
+	}
+	if !isTxHash(r.TxHash) {
+		return &ambiguousBroadcastError{cause: fmt.Errorf("%w (tx_hash %q)", ErrNoTxHash, r.TxHash)}
+	}
+	return nil
+}
+
+func nonEmpty(s *string) bool { return s != nil && *s != "" }
+
+// isTxHash reports whether s is a 32 byte hash in hex, which is how
+// monero-wallet-rpc reports a transaction hash.
+func isTxHash(s string) bool {
+	b, err := hex.DecodeString(s)
+	return err == nil && len(b) == 32
 }
 
 // GetTransferByTxid calls monero-wallet-rpc's "get_transfer_by_txid" method. It is a

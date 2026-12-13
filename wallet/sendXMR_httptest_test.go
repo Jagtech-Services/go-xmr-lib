@@ -278,7 +278,7 @@ func TestSendXMR_ClosesResponseBody(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"id":"0","jsonrpc":"2.0","result":{"tx_hash":"deadbeef"}}`))
+		_, _ = w.Write([]byte(`{"id":"0","jsonrpc":"2.0","result":{"tx_hash":"` + txHashA + `"}}`))
 	}))
 	defer server.Close()
 
