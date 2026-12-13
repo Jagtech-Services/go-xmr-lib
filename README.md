@@ -58,10 +58,17 @@ hash, err := v.HashWithContext(ctx, hashingBlob, seed) // seed: the 32 bytes of 
   and `ErrBadHeader` mean the request was refused; everything else is an
   infrastructure failure. `errors.As` to `*StatusError` gives the HTTP status.
 - The verifier pushes a seed the first time it is used, and again (once) if
-  the daemon answers 403 or 422 for it. Pushes are made one at a time, and
-  concurrent calls that need the same seed share one push. Upstream
-  randomx-service holds one seed, so alternating between two rebuilds the
-  dataset every time. The
+  the daemon answers 403 or 422 for it. A verifier makes one push at a
+  time. Calls that queued while a push of their seed was under way, or
+  before it started, share its outcome: if it succeeds they go on to hash,
+  and if it fails they return its error instead of sending the seed again.
+  A push that ended because its own caller's context was done is not
+  shared, and a call that queues after a failure pushes again. A call can
+  also wait for the pushes of other seeds queued before it, each bounded by
+  `SeedTimeout`, so give `HashWithContext` a deadline to bound the whole
+  call.
+- Upstream randomx-service holds one seed, so alternating between two
+  rebuilds the dataset every time. The
   [Jagtech fork](https://github.com/Jagtech-Services/randomx-service) holds
   several (`-seeds`, default 3); tell the verifier with `SetSeedSlots` or
   `AdoptSeedSlots` and it stops re-sending seeds the daemon still has.
@@ -287,8 +294,10 @@ Behaviour changes:
     such as 500, which looked like an invalid share. A 200 body must be
     exactly 64 hex digits.
   - A 422 (the daemon does not hold the seed) pushes the seed again and
-    retries once, as a 403 already did. Pushes are single-flight per
-    verifier, and an empty seed returns `ErrEmptySeed` without a request.
+    retries once, as a 403 already did. A verifier makes one push at a
+    time, and calls queued for a push of the same seed share its outcome,
+    a failure included. An empty seed returns `ErrEmptySeed` without a
+    request.
   - `POST /seed` is bounded by `SeedTimeout` (2 minutes, or the
     constructor's timeout if that is longer) instead of the constructor's
     timeout (10 seconds by default).
