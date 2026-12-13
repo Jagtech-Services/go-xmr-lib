@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -133,13 +134,13 @@ type RXVerifier struct {
 	httpSession *http.Client
 	uri         string
 
-	// seedMu guards seeds, seedSlots, seedGen, algorithm and
-	// observedAlgorithm. RXVerifier
-	// instances are shared across go-crypto-pool's multi-goroutine validation
-	// pool, so every read and write of them has to be synchronized. It is an
-	// RWMutex because the common case by far is Hash observing a seed that is
-	// already known to be loaded (a pure read); a plain Mutex would serialize
-	// otherwise fully parallel Hash calls on that path.
+	// seedMu guards seeds, seedSlots, seedGen, failSeq, failures, algorithm
+	// and observedAlgorithm. One RXVerifier is shared by all the goroutines
+	// of a caller's validation worker pool, so every read and write of these
+	// fields has to be synchronized. It is an RWMutex because the common
+	// case by far is Hash observing a seed that is already known to be
+	// loaded (a pure read); a plain Mutex would serialize otherwise fully
+	// parallel Hash calls on that path.
 	seedMu sync.RWMutex
 	// seeds are the seeds this verifier believes the daemon holds, most
 	// recently pushed first, at most seedSlots of them.
@@ -150,6 +151,13 @@ type RXVerifier struct {
 	// goroutine that queued up behind another goroutine's reseed tell that
 	// the reseed it wanted has already happened.
 	seedGen uint64
+	// failSeq counts the failed POST /seed calls recorded in failures.
+	failSeq uint64
+	// failures holds the most recent failed push of each of a few seeds,
+	// newest first, until that seed is pushed successfully. A caller that
+	// queued for a push lets a failure recorded after it queued stand for
+	// its own push; see reseed.
+	failures []seedFailure
 	// algorithm is the variant HashWithContext asks for; empty leaves the
 	// choice to the daemon.
 	algorithm string
@@ -162,16 +170,21 @@ type RXVerifier struct {
 	seedTimeout atomic.Int64
 
 	// reseedLock serializes POST /seed, so that callers that need the same
-	// seed at the same time send one push. randomx-service up to 1.1.0
-	// answers no request on a new connection while a seed load is pending,
-	// and upstream loads the seed again on every /seed, even one it holds,
-	// so N identical pushes could stall hashing N times over. From 1.2.0 the
-	// fork keeps hashing with the seeds it holds while it loads another,
-	// builds one seed at a time and makes a /seed for a seed it is already
-	// loading join that load, so a second identical push would only wait for
-	// the same build. It is a 1-slot channel rather than a mutex so a waiter
-	// can still give up when its context is done.
+	// seed at the same time send one push and share its outcome, success or
+	// failure (see reseed). randomx-service up to 1.1.0 answers no request
+	// on a new connection while a seed load is pending, and upstream loads
+	// the seed again on every /seed, even one it holds, so N identical
+	// pushes could stall hashing N times over. From 1.2.0 the fork keeps
+	// hashing with the seeds it holds while it loads another, builds one
+	// seed at a time and makes a /seed for a seed it is already loading join
+	// that load, so a second identical push would only wait for the same
+	// build. It is a 1-slot channel rather than a mutex so a waiter can
+	// still give up when its context is done.
 	reseedLock chan struct{}
+
+	// testHookReseedQueued, if set, is called by reseed before it waits for
+	// reseedLock. Tests set it before the verifier is used.
+	testHookReseedQueued func()
 }
 
 // knownSeed is a seed the daemon is believed to hold, and the value of
@@ -180,6 +193,14 @@ type RXVerifier struct {
 type knownSeed struct {
 	seed []byte
 	gen  uint64
+}
+
+// seedFailure is a failed push of seed: the error it returned, and the value
+// of RXVerifier.failSeq it was recorded at.
+type seedFailure struct {
+	seed []byte
+	seq  uint64
+	err  error
 }
 
 // NewRXVerifier returns a RXVerifier instance, which is used to wrap a connection to the RandomX verificaton daemon.
@@ -454,6 +475,12 @@ func (s *RXVerifier) NewSeed(input []byte) error {
 // already one of the seeds this verifier believes the daemon holds: that is the steady-state optimization
 // this type exists for (don't re-POST the same seed on every job fetch). Use
 // ForceSeedWithContext to push regardless of the cache.
+//
+// A verifier makes one push at a time. If another goroutine's push of input
+// ends while this call waits for its turn, this call takes that push's
+// outcome instead of sending input again: nil if it succeeded, its error if
+// it failed. A push that ended because its own caller's context was done is
+// not passed on; this call then pushes input itself.
 func (s *RXVerifier) NewSeedWithContext(ctx context.Context, input []byte) error {
 	if len(input) == 0 {
 		return ErrEmptySeed
@@ -467,9 +494,10 @@ func (s *RXVerifier) NewSeedWithContext(ctx context.Context, input []byte) error
 // ForceSeedWithContext POSTs input to /seed even when this verifier's cache
 // says the daemon already holds it. Use it when the caller knows the daemon's
 // state was reset out from under the cache; HashWithContext already does this
-// by itself on a 403 or 422. It sends nothing only if another goroutine of
-// this verifier pushed input after this call began, while this one waited for
-// its turn.
+// by itself on a 403 or 422. It sends nothing only if a push of input by
+// another goroutine of this verifier ended after this call began, while this
+// one waited for its turn: this call then returns nil if that push succeeded
+// and its error if it failed (see NewSeedWithContext).
 func (s *RXVerifier) ForceSeedWithContext(ctx context.Context, input []byte) error {
 	if len(input) == 0 {
 		return ErrEmptySeed
@@ -495,7 +523,25 @@ func (s *RXVerifier) ForceSeedWithContext(ctx context.Context, input []byte) err
 // heal. The cost is one narrow case. If the daemon loses the seed again
 // between that heal and processing such a request, the request's one retry
 // fails too, and the next call, which counts from its own send, pushes.
+//
+// A failure is shared the same way. If a push of seed failed after the
+// caller queued for its turn, and seed has not been pushed successfully
+// since, the caller returns that push's error without sending the seed
+// again: it waited for that push, and repeating it at once would only keep
+// the callers behind it waiting too, each for up to SeedTimeout. Callers
+// that queue after the failure push again, so a daemon that keeps failing
+// gets one push per wave of callers rather than one per caller. A push that
+// ended because its own caller's ctx was done is not shared, as it says
+// nothing about the daemon; one that ran out of SeedTimeout is.
+//
+// Waits for pushes of other seeds are not shared: a caller may wait for
+// every push queued before it, each bounded by SeedTimeout, unless its ctx
+// ends first.
 func (s *RXVerifier) reseed(ctx context.Context, seed []byte, force bool, since uint64) error {
+	queuedAt := s.failureCount()
+	if s.testHookReseedQueued != nil {
+		s.testHookReseedQueued()
+	}
 	select {
 	case s.reseedLock <- struct{}{}:
 	case <-ctx.Done():
@@ -507,7 +553,64 @@ func (s *RXVerifier) reseed(ctx context.Context, seed []byte, force bool, since 
 	if matches && (!force || gen > since) {
 		return nil
 	}
-	return s.postSeedWithContext(ctx, seed)
+	if err := s.failureSince(seed, queuedAt); err != nil {
+		return err
+	}
+	err := s.postSeedWithContext(ctx, seed)
+	if err != nil && ctx.Err() == nil {
+		s.recordFailure(seed, err)
+	}
+	return err
+}
+
+// failureCount returns how many failed pushes have been recorded so far.
+func (s *RXVerifier) failureCount() uint64 {
+	s.seedMu.RLock()
+	defer s.seedMu.RUnlock()
+	return s.failSeq
+}
+
+// failureSince returns the error of the last failed push of seed if it was
+// recorded after failureCount returned seq and seed has not been pushed
+// successfully since, and nil otherwise.
+func (s *RXVerifier) failureSince(seed []byte, seq uint64) error {
+	s.seedMu.RLock()
+	defer s.seedMu.RUnlock()
+	for _, f := range s.failures {
+		if bytes.Equal(f.seed, seed) {
+			if f.seq > seq {
+				return f.err
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
+// recordFailure records err as the outcome of the last push of seed. It
+// keeps one failure per seed and at most one more seed than seedSlots; a
+// failure dropped from the list only makes a caller queued for it push
+// again.
+func (s *RXVerifier) recordFailure(seed []byte, err error) {
+	s.seedMu.Lock()
+	defer s.seedMu.Unlock()
+	s.failSeq++
+	s.forgetFailureLocked(seed)
+	s.failures = append([]seedFailure{{seed: bytes.Clone(seed), seq: s.failSeq, err: err}}, s.failures...)
+	if limit := s.seedSlots + 1; len(s.failures) > limit {
+		s.failures = s.failures[:limit]
+	}
+}
+
+// forgetFailureLocked drops the recorded failure of seed, if any. Callers
+// hold seedMu for writing.
+func (s *RXVerifier) forgetFailureLocked(seed []byte) {
+	for i, f := range s.failures {
+		if bytes.Equal(f.seed, seed) {
+			s.failures = slices.Delete(s.failures, i, i+1)
+			return
+		}
+	}
 }
 
 // pushCount returns how many seeds this verifier has pushed so far, the
@@ -543,6 +646,7 @@ func (s *RXVerifier) postSeedWithContext(ctx context.Context, input []byte) erro
 		s.seedMu.Lock()
 		s.seedGen++
 		s.rememberSeedLocked(input, s.seedGen)
+		s.forgetFailureLocked(input)
 		s.seedMu.Unlock()
 		return nil
 	case http.StatusBadRequest:
