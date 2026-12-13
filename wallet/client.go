@@ -104,9 +104,21 @@ func (c *Client) call(ctx context.Context, method string, params any, out any) e
 // ErrAmbiguousBroadcast when it is ambiguous; errors.As finds the *RPCError
 // (and its code) either way, and the receipt's Error field is filled in.
 //
-// The classification assumes the HTTP client's transport never retries a
-// POST by itself: a retrying RoundTripper can turn a request that was
-// delivered into a final dial error, which is reported as not relayed.
+// Every definitive outcome rests on one precondition the library cannot
+// check: nothing between the caller and monero-wallet-rpc may retry or
+// replay the transfer request. That covers the HTTP client's RoundTripper
+// and every reverse proxy, service mesh, sidecar and load balancer on the
+// way, for example Envoy or Istio with a retry policy (retry_on with
+// per_try_timeout) or nginx with proxy_next_upstream ... non_idempotent.
+// SendXMR classifies the one answer it receives. If an earlier copy of the
+// request reached the wallet and was relayed, the copy that is answered
+// either fails with a refusal code (-16, -17 or -37, because the funds are
+// now locked), which SendXMR reports as definitive, or relays a second
+// payment and is reported as one success; a retrying RoundTripper can also
+// turn a delivered request into a final dial error. Behind such a layer no
+// outcome is definitive: disable its retries for the wallet's endpoint.
+// Neither SendXMR nor WalletHTTPClient resends a request that may have been
+// delivered.
 //
 // A successful call returns nil only if the wallet reports a transaction hash
 // and did not hand back a transaction set to sign. If it answers with an
