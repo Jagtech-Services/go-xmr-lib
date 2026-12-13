@@ -177,9 +177,28 @@ if tmpl.NextSeedHash != "" {
   push evicts the current one.
 - The call waits for the daemon to answer the push, which can take as long
   as loading the seed (bounded by `ctx` and `SeedTimeout`), so make it off
-  the share path, for example in its own goroutine. Hashing with seeds the
-  verifier already holds does not wait for it; whether the daemon keeps
-  hashing while it loads the seed depends on the daemon's version.
+  the share path, for example in its own goroutine. On the verifier's side,
+  hashing with the seeds it already holds does not wait for it.
+- What the daemon does while it loads the seed depends on its version. From
+  1.2.0 the fork keeps hashing with the seeds it holds. It answers a hash
+  for the seed being loaded with 422 at once, and the verifier then pushes
+  that seed, which joins the load, and retries the hash once, so that call
+  waits for the load (bounded by `ctx` and `SeedTimeout`).
+- Pre-warm only against the fork from 1.2.0. Up to 1.1.0, randomx-service
+  starts a load only once every other connection to it has ended: its
+  client closed it, it had no request for 5 seconds, or it reached its limit
+  of requests (5000 in the fork, 5 upstream). Until then the daemon answers
+  requests on the connections that are open, and from the push until the
+  load is done it answers none on a new connection. A pool that keeps
+  hashing with the current seed therefore holds off the load of the next
+  one. The push waits, up to `SeedTimeout`, and giving up on it does not
+  withdraw it; a hash that needs a new connection meanwhile waits too, and
+  fails after the 10 second `/hash` timeout. At the epoch change itself
+  every share needs the new seed and waits for the push, so the pool's
+  connections fall idle, the load starts about 5 seconds later and takes
+  about 15 to 30 seconds in full memory. Another client that keeps a
+  connection in use (a pool with another seed, or a monitor that polls
+  `/info`) holds off that load as well.
 
 ## Daemon and wallet
 
