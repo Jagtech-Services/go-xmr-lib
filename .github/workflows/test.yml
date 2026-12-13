@@ -12,11 +12,18 @@ name: test
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 1.24 is the minimum in go.mod; oldstable and stable are the two
+        # supported Go releases, which consumers build with.
+        go: ['1.24', oldstable, stable]
+    name: test (Go ${{ matrix.go }})
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: ${{ matrix.go }}
       - name: gofmt
         run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
       - name: vet
@@ -24,9 +31,19 @@ jobs:
       - name: test
         run: go test -race -count=1 ./...
       - name: fuzz (short)
+        if: matrix.go == 'stable'
         run: |
           go test ./support -run '^$' -fuzz FuzzParseBlockFromTemplateBlob -fuzztime 20s
           go test ./support -run '^$' -fuzz FuzzValidateAddress -fuzztime 20s
+
+  # Reports known vulnerabilities in the code paths the module actually calls,
+  # in its dependencies and in the standard library of the current Go release.
+  govulncheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: golang/govulncheck-action@v1
+        with:
+          go-version-input: stable
 
   # Runs the library against real services: monerod in regtest mode (no sync,
   # mines on demand), monero-wallet-rpc and randomx-service. Everything is
@@ -45,14 +62,14 @@ jobs:
       RANDOMX_REQUIRE_ALGORITHMS: rx/0,rx/2
       RANDOMX_SERVICE_ADDR: http://127.0.0.1:39093
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
 
       - name: cache monero binaries
         id: monero
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/monero
           key: monero-${{ env.MONERO_VERSION }}-${{ env.MONERO_SHA256 }}
@@ -66,7 +83,7 @@ jobs:
 
       - name: cache randomx-service
         id: randomx
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/randomx-service
           key: randomx-service-${{ runner.os }}-${{ env.RANDOMX_SERVICE_REF }}
