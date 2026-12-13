@@ -47,9 +47,12 @@ trap cleanup EXIT
 	--rpc-bind-ip 127.0.0.1 --rpc-bind-port "$WALLET_PORT" --disable-rpc-login \
 	--wallet-dir "$state/wallets" --log-file "$state/wallet-rpc.log" &
 
-# Cache-only on purpose: the default full-memory mode builds a 2 GiB dataset
-# for every seed, which takes longer than the library's request timeout on a
-# small machine and tests nothing extra about this library.
+# Cache-only on purpose, to keep the job's memory and time small: the default
+# full-memory mode needs a 2 GiB dataset per seed slot (the fork's -seeds
+# defaults to 3) and rebuilds one for every new seed. That is not a limit of
+# the library: POST /seed is bounded by the verifier's SeedTimeout (2 minutes
+# by default), not by its 10 second request timeout. Full-memory mode is not
+# exercised here.
 "$RANDOMX_SERVICE_BIN" -host 127.0.0.1 -port "$RANDOMX_PORT" -threads 2 -flags "$RANDOMX_FLAGS" &
 
 # Stop everything as soon as any one of them exits.
