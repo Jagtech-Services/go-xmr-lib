@@ -82,7 +82,8 @@ hash, err := v.HashAlgorithmWithContext(ctx, algorithm, hashingBlob, seed)
   exactly as before.
 - `HashWithContext` returns the raw RandomX hash. `hashValidation.Commitment`
   computes the RandomX commitment for chains that compare that against the
-  difficulty.
+  difficulty. It takes the 32 raw hash bytes and returns
+  `ErrInvalidHashLength` for anything else, such as the hash's hex text.
 
 ## Daemon and wallet
 
