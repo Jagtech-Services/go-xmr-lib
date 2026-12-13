@@ -114,6 +114,16 @@ const DefaultRXVerifierMaxIdleConns = DefaultRXVerifierMaxIdleConnsPerHost
 // being fixed -- workers blocking in the transport waiting for a connection
 // slot. Concurrency is the caller's worker pool's job to bound; this
 // transport's job is to make sure those workers get a warm socket.
+//
+// IdleConnTimeout is also left alone, at 90 seconds, although randomx-service
+// closes a connection that has been idle for 5. A timeout below 5 seconds
+// here would save no connection: the service closes each of those a moment
+// later anyway, and connections used every 4 to 5 seconds would be opened
+// anew each time instead of reused. It would also tie this client to a
+// constant of one server build, and would not cover a transport the caller
+// supplies. What the difference between the two timeouts can cause, a
+// request written to a connection just as the service closes it, is handled
+// per request instead: see allowResend.
 func newPooledTransport() *http.Transport {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConnsPerHost = DefaultRXVerifierMaxIdleConnsPerHost
@@ -401,6 +411,29 @@ func (s *RXVerifier) hash(ctx context.Context, algorithm string, input []byte, s
 	return hash, err
 }
 
+// allowResend marks req, a POST, as safe to send a second time.
+//
+// randomx-service closes a keep-alive connection that has had no request for
+// 5 seconds, and the verifier's transport keeps an idle connection for longer
+// (90 seconds by default). A request can therefore be written to a connection
+// just as the service closes it. net/http sends a request again by itself, on
+// another connection, when a connection it had used before fails like that
+// before the first byte of an answer. It does so for a POST only if the
+// request has an Idempotency-Key header; without one the caller gets the
+// transport's error (EOF, or "server closed idle connection") although the
+// service and the request are fine. A header entry with no value counts and
+// is not sent, so the requests on the wire are unchanged.
+//
+// Both requests are safe to repeat, also when the service did get the first
+// one (a connection can fail for other reasons): a hash depends only on its
+// input, seed and variant, and pushing a seed twice loads it once (the fork)
+// or twice with the same result (upstream). A request that failed on a
+// connection opened for it is not sent again, and neither is one whose
+// context is done.
+func allowResend(req *http.Request) {
+	req.Header["Idempotency-Key"] = nil
+}
+
 // doHash issues the actual POST /hash request and decodes the response. It
 // assumes the caller has already ensured (or deliberately skipped ensuring)
 // that the daemon has the right seed loaded.
@@ -409,6 +442,7 @@ func (s *RXVerifier) doHash(ctx context.Context, algorithm string, input []byte,
 	if err != nil {
 		return nil, err
 	}
+	allowResend(req)
 	req.Header.Set("Content-Type", "application/x.randomx+bin")
 	req.Header.Set("RandomX-Seed", hex.EncodeToString(seed))
 	if algorithm != "" {
@@ -633,6 +667,7 @@ func (s *RXVerifier) postSeedWithContext(ctx context.Context, input []byte) erro
 	if err != nil {
 		return err
 	}
+	allowResend(req)
 	req.Header.Set("Content-Type", "application/x.randomx+bin")
 	client := *s.httpSession // same transport and redirect policy
 	client.Timeout = 0       // bounded by ctx instead
