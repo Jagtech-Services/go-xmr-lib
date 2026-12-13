@@ -21,11 +21,14 @@ import (
 // with least-recently-used eviction, and a RandomX variant chosen per request
 // and confirmed in the response.
 type forkDaemon struct {
-	mu        sync.Mutex
-	slots     int
-	seeds     []string // hex, most recently used first
-	def       string
-	legacy    bool // ignore RandomX-Algorithm, like a daemon that predates it
+	mu     sync.Mutex
+	slots  int
+	seeds  []string // hex, most recently used first
+	def    string
+	legacy bool // ignore RandomX-Algorithm, like a daemon that predates it
+	// seedGate, if set (under mu), holds every POST /seed until it can
+	// receive from it, like a dataset build in progress.
+	seedGate  chan struct{}
 	seedPosts atomic.Int64
 	hashes    atomic.Int64
 	srv       *httptest.Server
@@ -43,6 +46,12 @@ func newForkDaemon(t *testing.T, slots int, def string) *forkDaemon {
 	mux.HandleFunc("/seed", func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		d.seedPosts.Add(1)
+		d.mu.Lock()
+		gate := d.seedGate
+		d.mu.Unlock()
+		if gate != nil {
+			<-gate
+		}
 		d.mu.Lock()
 		d.touchLocked(hex.EncodeToString(b), true)
 		d.mu.Unlock()
