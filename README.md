@@ -35,6 +35,13 @@ A parsed template serializes back to the exact bytes it came from. Layouts the
 package cannot reproduce (more than one miner input, an unknown output type)
 are refused with `support.ErrUnsupportedBlock` rather than guessed at.
 
+`support` implements Monero's block layout for major versions 1 to 16.
+Version 17 (FCMP++ and Carrot, the hard fork that also brings RandomX v2) is
+not supported yet: its miner output is a Carrot output, and its blocks carry
+the FCMP++ tree layer count and tree root after the transaction hashes, which
+also enter the hashing blob. `ParseBlockFromTemplateBlob` refuses a v17
+template with `ErrUnsupportedBlock` rather than produce a wrong hashing blob.
+
 `BlockHeader.Nonce` holds the four nonce bytes read big-endian, which is the
 byte-swap of the number Monero reports; see its doc comment before setting it
 from a number.
@@ -44,46 +51,120 @@ from a number.
 ```go
 v := hashValidation.NewRXVerifier("http://127.0.0.1:39093")
 if err := v.CheckAlgorithm(ctx, hashValidation.AlgorithmRX0); err != nil { /* wrong daemon */ }
-hash, err := v.HashWithContext(ctx, hashingBlob, seed)
-```
-
-Across the RandomX v2 fork, one verifier and one daemon serve both variants.
-Pick the variant per share from the block it was mined for:
-
-```go
-v := hashValidation.NewRXVerifier("http://127.0.0.1:39093")
-info, err := v.InfoWithContext(ctx)
-if err != nil || !info.Supports(hashValidation.AlgorithmRX2) { /* daemon too old for the fork */ }
-v.AdoptSeedSlots(ctx) // remember as many seeds as the daemon holds
-
-algorithm := hashValidation.AlgorithmRX0
-if block.MajorVersion >= rxV2MajorVersion {
-	algorithm = hashValidation.AlgorithmRX2
-}
-hash, err := v.HashAlgorithmWithContext(ctx, algorithm, hashingBlob, seed)
+hash, err := v.HashWithContext(ctx, hashingBlob, seed) // seed: the 32 bytes of seed_hash, hex-decoded
 ```
 
 - An error never means "invalid share". `ErrInvalidBody`, `ErrPayloadTooLarge`
   and `ErrBadHeader` mean the request was refused; everything else is an
   infrastructure failure. `errors.As` to `*StatusError` gives the HTTP status.
 - The verifier pushes a seed the first time it is used, and again (once) if
-  the daemon answers 403 or 422 for it. Upstream randomx-service holds one
-  seed, so alternating between two rebuilds the dataset every time. The
+  the daemon answers 403 or 422 for it. Pushes are made one at a time, and
+  concurrent calls that need the same seed share one push. Upstream
+  randomx-service holds one seed, so alternating between two rebuilds the
+  dataset every time. The
   [Jagtech fork](https://github.com/Jagtech-Services/randomx-service) holds
   several (`-seeds`, default 3); tell the verifier with `SetSeedSlots` or
   `AdoptSeedSlots` and it stops re-sending seeds the daemon still has.
+- A `POST /seed` can take far longer than a hash, so it has its own bound,
+  `SeedTimeout`: `DefaultRXVerifierSeedTimeout` (2 minutes), or the
+  constructor's timeout if that is longer. `SetSeedTimeout` changes it. The
+  constructor's timeout bounds `/hash` and `/info`.
 - `rx/0` is RandomX v1 and `rx/2` is RandomX v2; there is no `rx/1`. Both use
   the same seed, cache and dataset. `HashAlgorithmWithContext` (or
   `SetAlgorithm` for `HashWithContext`) asks for a variant with the
   `RandomX-Algorithm` header and requires the daemon to confirm it in the
   response, which the fork does from v1.1.0. A daemon that ignores the header
   gets `ErrAlgorithmMismatch` instead of having its rx/0 hash taken for rx/2.
-  With no variant chosen, nothing is sent and the daemon's default applies,
-  exactly as before.
-- `HashWithContext` returns the raw RandomX hash. `hashValidation.Commitment`
-  computes the RandomX commitment for chains that compare that against the
-  difficulty. It takes the 32 raw hash bytes and returns
-  `ErrInvalidHashLength` for anything else, such as the hash's hex text.
+- With no variant chosen, no header is sent and the daemon's default applies.
+  If the daemon reports its variant in the response, the verifier remembers
+  the first one (`ObservedAlgorithm`) and fails every later answer that
+  reports another variant, or none, with `ErrAlgorithmMismatch`, so a daemon
+  restarted with a different `-algo` cannot slip in hashes of the wrong
+  variant. `SetAlgorithm` clears what was remembered.
+- The verifier does not follow HTTP redirects; a 3xx is an `ErrInvalidResponse`.
+
+### Across the RandomX v2 fork
+
+One verifier and one fork daemon serve both variants. Pick the variant per
+share from the major version of the block it was mined for:
+
+```go
+// Provisional: monero-project/monero PR #10038 switches the proof of work to
+// RandomX v2, with the commitment below, at hard fork version 17. The PR is
+// not merged yet (December 2026); check this value against the Monero release
+// before relying on it.
+const rxV2MajorVersion = 17
+
+v := hashValidation.NewRXVerifier("http://127.0.0.1:39093")
+info, err := v.InfoWithContext(ctx)
+if err != nil || !info.Supports(hashValidation.AlgorithmRX2) { /* daemon too old for the fork */ }
+if _, err := v.AdoptSeedSlots(ctx); err != nil { /* remember as many seeds as the daemon holds */ }
+
+algorithm := hashValidation.AlgorithmRX0
+if majorVersion >= rxV2MajorVersion {
+	algorithm = hashValidation.AlgorithmRX2
+}
+raw, err := v.HashAlgorithmWithContext(ctx, algorithm, hashingBlob, seed)
+if err != nil { /* infrastructure failure, not an invalid share */ }
+pow := raw
+if majorVersion >= rxV2MajorVersion {
+	c, err := hashValidation.Commitment(hashingBlob, raw)
+	if err != nil { /* raw is not 32 bytes */ }
+	pow = c[:]
+}
+// pow is the value to compare with the miner's result and against the
+// share and network difficulty.
+```
+
+- From v17 Monero compares the **commitment**, `Commitment(hashing_blob, raw
+  rx/2 hash)` (Blake2b-256 of the hashing blob followed by the raw hash),
+  against the difficulty, not the raw hash. `HashAlgorithmWithContext`
+  returns the raw hash; apply `Commitment` to it yourself. `Commitment`
+  takes the 32 raw hash bytes and returns `ErrInvalidHashLength` for
+  anything else, such as the hash's hex text.
+- XMRig names the two the other way round. For rx/2 its share's `result` is
+  the commitment, and the `commitment` parameter it sends with it is the raw
+  hash. Compare `pow` with `result`.
+- `majorVersion` is the major version of the template the job was built
+  from. `support` cannot parse a v17 template yet (see
+  [Block templates](#block-templates)), so take it from the template blob
+  itself: the blob starts with the major version as a varint, which is a
+  single byte for every version below 128.
+- The v17 rules come from PR #10038, and Monero's fcmp++-stage beta
+  (v0.19.0.0-beta.3.1) implements the same. The PR was still open in
+  December 2026, and the rules may change before it merges.
+
+### Pre-warming the next seed
+
+Loading a new seed takes a while: a full-memory daemon builds a new dataset.
+Push the next epoch's seed as soon as `get_block_template` reports it
+(`next_seed_hash`, `daemon.BlockTemplate.NextSeedHash`, empty until the daemon
+knows it), so that the daemon holds the current and the next seed when the
+epoch changes:
+
+```go
+if tmpl.NextSeedHash != "" {
+	next, err := hex.DecodeString(tmpl.NextSeedHash)
+	if err == nil {
+		err = v.NewSeedWithContext(ctx, next) // nothing is sent once it has been pushed
+	}
+	if err != nil { /* log it; the epoch change will push the seed anyway */ }
+}
+```
+
+- Both sides need room for both seeds. The daemon must be the fork with
+  `-seeds` of at least 2 (at least 2 for every seed source, such as each coin,
+  that shares it), and the verifier must know it: `AdoptSeedSlots`, or
+  `SetSeedSlots(2)` or more. With the default of one slot the verifier forgets
+  the current seed when it pushes the next one, and the next share for the
+  current seed pushes it again.
+- Do not pre-warm against upstream randomx-service: it holds one seed, so the
+  push evicts the current one.
+- The call waits for the daemon to answer the push, which can take as long
+  as loading the seed (bounded by `ctx` and `SeedTimeout`), so make it off
+  the share path, for example in its own goroutine. Hashing with seeds the
+  verifier already holds does not wait for it; whether the daemon keeps
+  hashing while it loads the seed depends on the daemon's version.
 
 ## Daemon and wallet
 
@@ -99,11 +180,101 @@ receipt, err := w.SendXMR(ctx, transfer)
 JSON-RPC errors come back as `*RPCError` (with the code), non-2xx responses as
 `*HTTPError`. The package-level functions (`daemon.GetBlockTemplate`,
 `wallet.SendXMR`, ...) do the same against the endpoint in the `MONERO_DAEMON`
-/ `MONERO_WALLET` environment variable.
+/ `MONERO_WALLET` environment variable. `DaemonHTTPClient` and
+`WalletHTTPClient`, the default clients, do not follow HTTP redirects; a
+client you set in `HTTPClient` is used as given.
 
 `SendXMR` moves money. If `errors.Is(err, wallet.ErrAmbiguousBroadcast)`, the
 transfer may have gone out: reconcile with `GetTransfers` (match destination
 and amount) before retrying.
+
+- Only failures known to come before the wallet handed the transaction to
+  monerod are definitive: the request was never sent or the connection never
+  established, an HTTP status that means the request never reached
+  monero-wallet-rpc's handler (400, 401, 403, 404, 405, 407, 411, 413, 414,
+  431), or a JSON-RPC error code that monero-wallet-rpc raises only before it
+  commits (such as -17, not enough money; the list is on
+  `transferRefusedCodes` in `wallet/errors.go`).
+- Everything else is ambiguous: the JSON-RPC errors -38, -4 and -1 (which
+  can come after the transaction was sent), any other HTTP status, a
+  timeout, a dropped connection and an unreadable answer.
+- `SendXMR` never follows a redirect, even with your own `HTTPClient`; a 3xx
+  is ambiguous.
+- A success answer must carry the transaction hash; one without it is
+  ambiguous (`ErrNoTxHash`). A watch-only or multisig wallet answers with a
+  transaction set to sign instead of broadcasting, and `SendXMR` returns
+  `ErrNotRelayed` with the set in the receipt.
+
+## Upgrading from 1.1.x
+
+Source-incompatible changes (from `gorelease -base=v1.1.0`):
+
+- `daemon`: the difficulty, cumulative difficulty and reward fields are
+  `uint64` (they were `int` or `int64`, which cannot decode values of 2^63
+  and above): `BlockHeader.CumulativeDifficulty`, `CumulativeDifficultyTop64`,
+  `Difficulty`, `DifficultyTop64` and `Reward`; `BlockTemplate.Difficulty`;
+  `BlockTemplateResponse.Result.Difficulty`, `DifficultyTop64` and
+  `ExpectedReward`. `GenericParamsRequest.Params` is `any` (it was `string`).
+- `wallet`: the amount and fee fields are `uint64` (they were `int64`):
+  `XMRPayment.Amount`, `XMRTransferDestination.Amount`,
+  `XMRTransferInfo.Amount`, `Amounts`, `Fee` and `UnlockTime`, and
+  `XMRTransferReceipt.Result.Amount` and `Fee`.
+- `hashValidation`: `ValidatorInfo` gained slice fields, so it can no longer
+  be compared with `==`.
+
+Code that assigns these fields to variables of the old types needs a
+conversion. The signatures of `NewRXVerifier`, `Hash`, `HashWithContext`,
+`NewSeed`, `Info`, `ParseBlockFromTemplateBlob`, `GetBlockHashingBlob`,
+`GetBlockID`, `IsValidMainnet` and `IsValidTestnet` are unchanged.
+
+Behaviour changes:
+
+- `hashValidation`
+  - Every non-200 answer is an error, a `*StatusError` wrapping one of the
+    sentinel errors. 1.1.x returned a nil hash and a nil error for statuses
+    such as 500, which looked like an invalid share. A 200 body must be
+    exactly 64 hex digits.
+  - A 422 (the daemon does not hold the seed) pushes the seed again and
+    retries once, as a 403 already did. Pushes are single-flight per
+    verifier, and an empty seed returns `ErrEmptySeed` without a request.
+  - `POST /seed` is bounded by `SeedTimeout` (2 minutes, or the
+    constructor's timeout if that is longer) instead of the constructor's
+    timeout (10 seconds by default).
+  - In default mode a change in the variant the daemon reports fails with
+    `ErrAlgorithmMismatch` (see `ObservedAlgorithm`).
+  - Redirects are not followed.
+  - `Hash`, `NewSeed` and `Info` are deprecated in favour of their
+    `WithContext` forms; they still work.
+- `support`
+  - `ParseBlockFromTemplateBlob` returns an error wrapping `ErrBlobTruncated`
+    or `ErrUnsupportedBlock` for input it used to panic on or misparse,
+    including v17 templates.
+  - Blocks with 128 or more transactions and extra nonces of 128 or more
+    bytes serialize correctly, `tx_extra` round-trips byte for byte, and a
+    missing nonce field is no longer invented. `UpdateNonce` no longer writes
+    into the caller's slice. The MinerGate `tx_extra` tag is 0xDE.
+  - Address validation checks the decoded length and the standard and
+    integrated lengths. `IsValidMainnet` no longer accepts prefix 0x11,
+    `IsValidTestnet` accepts integrated addresses, and `IsValidStagenet` is
+    new. Short input returns an error instead of panicking.
+- `daemon`
+  - Parameters are sent as a JSON object; 1.1.x sent a JSON string that
+    monerod did not read as parameters.
+  - A JSON-RPC error answer returns `*RPCError`, and a status other than
+    "OK" returns `ErrStatus`; 1.1.x returned zero values and a nil error.
+  - `DaemonHTTPClient` does not follow redirects.
+- `wallet`
+  - `SendXMR` reports every failure as `ErrAmbiguousBroadcast` unless it is
+    known that nothing was relayed (see above). 1.1.x treated JSON-RPC errors
+    and non-2xx statuses as definitive, which could invite a retry that pays
+    twice.
+  - `SendXMR` returns `ErrNotRelayed` for a transaction set to sign and
+    `ErrNoTxHash` (ambiguous) for a success answer without a hash; 1.1.x
+    reported both as success.
+  - JSON-RPC errors are `*RPCError`, and `SaveWalletState` reports them.
+  - `PaymentID` is deprecated: monero-wallet-rpc rejects transfers that set
+    one, so it cannot be used to reconcile.
+  - `WalletHTTPClient` does not follow redirects.
 
 ## Tests
 
