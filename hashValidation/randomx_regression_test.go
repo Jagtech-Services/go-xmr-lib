@@ -262,7 +262,10 @@ var referenceVectors = []struct {
 // reference vector.
 func TestCommitmentReferenceVector(t *testing.T) {
 	hash, _ := hex.DecodeString(referenceVectors[0].rx2)
-	got := Commitment([]byte(referenceVectors[0].input), hash)
+	got, err := Commitment([]byte(referenceVectors[0].input), hash)
+	if err != nil {
+		t.Fatal(err)
+	}
 	const want = "133be717399046b03ae82ce8ddd9d1ee4d3ea7fca03a50dec09b6848cbb98e18"
 	if hex.EncodeToString(got[:]) != want {
 		t.Fatalf("Commitment = %x, want %s", got, want)

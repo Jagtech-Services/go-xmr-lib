@@ -37,6 +37,10 @@ var (
 	// ErrUnknownAlgorithm is returned without touching the wire for a variant
 	// name other than AlgorithmRX0 and AlgorithmRX2.
 	ErrUnknownAlgorithm = errors.New("unknown RandomX variant")
+	// ErrInvalidHashLength is returned by Commitment for a hash that is not
+	// HashSize bytes long, such as the hash's hex text or a nil slice left by
+	// an ignored error.
+	ErrInvalidHashLength = errors.New("randomx hash is not 32 bytes")
 )
 
 // StatusError is the error for every non-success HTTP status from the daemon.
