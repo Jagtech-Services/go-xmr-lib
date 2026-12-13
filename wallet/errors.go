@@ -37,6 +37,12 @@ var ErrNoTxHash = errors.New("xmr wallet rpc: transfer result has no valid trans
 // daemon. Every other code, including ones added by later wallet versions, is
 // treated as ambiguous by SendXMR.
 //
+// A code proves this only for the request the wallet answered. If something
+// on the way (a retrying proxy, mesh or load balancer, or a RoundTripper)
+// sent the same request before and that copy was relayed, the answer to the
+// retry is typically -16, -17 or -37 because the funds are now locked; see
+// the precondition on SendXMR. The same holds for transferRefusedStatuses.
+//
 // Source: monero v0.18.5.4 (monero-project/monero tag v0.18.5.4) and the
 // v0.19 stressnet beta (seraphis-migration/monero tag v0.19.0.0-beta.3.1),
 // src/wallet/wallet_rpc_server.cpp on_transfer, validate_transfer,

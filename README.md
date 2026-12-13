@@ -225,6 +225,18 @@ and amount) before retrying.
   ambiguous (`ErrNoTxHash`). A watch-only or multisig wallet answers with a
   transaction set to sign instead of broadcasting, and `SendXMR` returns
   `ErrNotRelayed` with the set in the receipt.
+- All of this holds only if nothing between your code and
+  monero-wallet-rpc retries or replays the transfer request: not your
+  `HTTPClient`'s transport, and not a reverse proxy, service mesh, sidecar
+  or load balancer (Envoy or Istio with a retry policy such as `retry_on`
+  with `per_try_timeout`, nginx with `proxy_next_upstream ...
+  non_idempotent`). `SendXMR` classifies the one answer it gets. If an
+  earlier copy of the request was relayed, the retry is refused with -16,
+  -17 or -37 because the funds are now locked, which looks definitive, or
+  it pays a second time and is reported as one success. Disable retries
+  for the wallet's endpoint; behind a layer that retries, no outcome is
+  definitive. `SendXMR` and `WalletHTTPClient` never resend a request that
+  may have been delivered.
 
 ## Upgrading from 1.1.x
 
@@ -298,7 +310,8 @@ Behaviour changes:
   - `SendXMR` reports every failure as `ErrAmbiguousBroadcast` unless it is
     known that nothing was relayed (see above). 1.1.x treated JSON-RPC errors
     and non-2xx statuses as definitive, which could invite a retry that pays
-    twice.
+    twice. Check that nothing in front of monero-wallet-rpc retries the
+    transfer request (see above).
   - `SendXMR` returns `ErrNotRelayed` for a transaction set to sign and
     `ErrNoTxHash` (ambiguous) for a success answer without a hash; 1.1.x
     reported both as success.

@@ -8,9 +8,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -316,5 +318,65 @@ func TestTransferRefusedStatusesAreExactlyTheRefusals(t *testing.T) {
 		if !transferRefusedStatuses[status] {
 			t.Errorf("status %d missing from transferRefusedStatuses", status)
 		}
+	}
+}
+
+// SendXMR's definitive outcomes are only sound if a transfer request that may
+// have reached the wallet is never sent again (see SendXMR). This pins the
+// part of that the library controls: neither SendXMR nor the default
+// client's transport resends a transfer whose request was delivered, even on
+// a reused keep-alive connection, where net/http does retry requests it
+// considers replayable (such as one carrying an Idempotency-Key header).
+func TestSendXMR_DeliveredTransferIsNeverResent(t *testing.T) {
+	var transfers, conns atomic.Int64
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Method != "transfer" {
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":"0","result":{}}`)
+			return
+		}
+		// The wallet got the whole request (and may be relaying it); the
+		// connection drops before it answers.
+		transfers.Add(1)
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			conn.Close()
+		}
+	}))
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			conns.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	c := NewClient(srv.URL) // WalletHTTPClient, as consumers use by default
+	reused := false
+	for attempt := 0; attempt < 20 && !reused; attempt++ {
+		// A call that leaves an idle keep-alive connection behind.
+		if _, err := c.GetTransfers(context.Background(), GetTransfersParams{Out: true}); err != nil {
+			t.Fatal(err)
+		}
+		var gotConn []bool
+		ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) { gotConn = append(gotConn, info.Reused) },
+		})
+		before := transfers.Load()
+		_, err := c.SendXMR(ctx, XMRWalletTransfer{Destinations: []XMRPayment{{Amount: 1, Address: "a"}}})
+		if !errors.Is(err, ErrAmbiguousBroadcast) {
+			t.Fatalf("attempt %d: err = %v, want ErrAmbiguousBroadcast", attempt, err)
+		}
+		if got := transfers.Load() - before; got != 1 || len(gotConn) != 1 {
+			t.Fatalf("attempt %d: the wallet received the transfer %d times over %d connections (reused %v), want once",
+				attempt, got, len(gotConn), gotConn)
+		}
+		reused = gotConn[0]
+	}
+	if !reused {
+		t.Fatalf("no transfer went over a reused connection (%d connections); the retry path was not exercised", conns.Load())
 	}
 }
