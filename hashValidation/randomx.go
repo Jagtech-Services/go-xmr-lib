@@ -332,13 +332,14 @@ func (s *RXVerifier) hash(ctx context.Context, algorithm string, input []byte, s
 	if len(seed) == 0 {
 		return nil, ErrEmptySeed
 	}
-	gen, matches := s.seedState(seed)
-	if !matches {
-		if err := s.reseed(ctx, seed, gen, false); err != nil {
+	if _, matches := s.seedState(seed); !matches {
+		if err := s.reseed(ctx, seed, false, 0); err != nil {
 			return nil, err
 		}
-		gen, _ = s.seedState(seed)
 	}
+	// A push that completes after this point may already have healed a 403
+	// or 422 this request gets; see reseed.
+	sentAt := s.pushCount()
 	hash, err := s.doHash(ctx, algorithm, input, seed)
 
 	// PRODUCTION INCIDENT (2026-10-11, jagtech sxmr/Tari leaf fleet): the
@@ -351,7 +352,7 @@ func (s *RXVerifier) hash(ctx context.Context, algorithm string, input []byte, s
 	// the seed unconditionally and retry once. Deterministic request errors
 	// (400/413/415) are never retried.
 	if errors.Is(err, ErrNotInitialized) || errors.Is(err, ErrBadSeed) {
-		if rerr := s.reseed(ctx, seed, gen, true); rerr != nil {
+		if rerr := s.reseed(ctx, seed, true, sentAt); rerr != nil {
 			return nil, rerr
 		}
 		return s.doHash(ctx, algorithm, input, seed)
@@ -437,33 +438,44 @@ func (s *RXVerifier) NewSeedWithContext(ctx context.Context, input []byte) error
 	if len(input) == 0 {
 		return ErrEmptySeed
 	}
-	gen, matches := s.seedState(input)
-	if matches {
+	if _, matches := s.seedState(input); matches {
 		return nil
 	}
-	return s.reseed(ctx, input, gen, false)
+	return s.reseed(ctx, input, false, 0)
 }
 
 // ForceSeedWithContext POSTs input to /seed even when this verifier's cache
 // says the daemon already holds it. Use it when the caller knows the daemon's
 // state was reset out from under the cache; HashWithContext already does this
-// by itself on a 403 or 422.
+// by itself on a 403 or 422. It sends nothing only if another goroutine of
+// this verifier pushed input after this call began, while this one waited for
+// its turn.
 func (s *RXVerifier) ForceSeedWithContext(ctx context.Context, input []byte) error {
 	if len(input) == 0 {
 		return ErrEmptySeed
 	}
-	gen, _ := s.seedState(input)
-	return s.reseed(ctx, input, gen, true)
+	return s.reseed(ctx, input, true, s.pushCount())
 }
 
 // reseed pushes seed to the daemon, one caller at a time.
 //
-// observedGen is what seedState reported for seed when the caller decided a
-// reseed was needed. Once the caller holds the lock, a cache that holds seed
-// means another goroutine got there first, and the push is skipped -- unless
-// force is set and seed has not been pushed again since observedGen, which is
-// the case where the cache is what is stale.
-func (s *RXVerifier) reseed(ctx context.Context, seed []byte, observedGen uint64, force bool) error {
+// Without force, a cache that holds seed once the caller has the lock means
+// another goroutine got there first, and the push is skipped.
+//
+// With force the cache is known to be stale, so holding seed proves nothing.
+// since is pushCount when the caller's evidence of that began: when the
+// /hash request that got a 403 or 422 was sent, or when ForceSeedWithContext
+// was called. The push is skipped only if this verifier pushed seed after
+// that, which is when its generation is greater than since; a seed declared
+// with SetCurrentSeed and never pushed has generation 0, which never counts.
+//
+// Counting from the send rather than from the answer keeps a restart storm to
+// one push: every goroutine whose request was already in flight when the
+// first heal completed skips its own, although its 403 may arrive after that
+// heal. The cost is one narrow case. If the daemon loses the seed again
+// between that heal and processing such a request, the request's one retry
+// fails too, and the next call, which counts from its own send, pushes.
+func (s *RXVerifier) reseed(ctx context.Context, seed []byte, force bool, since uint64) error {
 	select {
 	case s.reseedLock <- struct{}{}:
 	case <-ctx.Done():
@@ -472,10 +484,18 @@ func (s *RXVerifier) reseed(ctx context.Context, seed []byte, observedGen uint64
 	defer func() { <-s.reseedLock }()
 
 	gen, matches := s.seedState(seed)
-	if matches && (!force || gen != observedGen) {
+	if matches && (!force || gen > since) {
 		return nil
 	}
 	return s.postSeedWithContext(ctx, seed)
+}
+
+// pushCount returns how many seeds this verifier has pushed so far, the
+// generation the next push will exceed.
+func (s *RXVerifier) pushCount() uint64 {
+	s.seedMu.RLock()
+	defer s.seedMu.RUnlock()
+	return s.seedGen
 }
 
 // postSeedWithContext issues the actual POST /seed request and, on success,
@@ -720,13 +740,22 @@ func (s *RXVerifier) AdoptSeedSlots(ctx context.Context) (int, error) {
 //
 // It replaces everything the verifier believes about the daemon's seeds with
 // input alone, without touching the wire. The seed is copied, so the caller
-// may reuse input afterwards.
+// may reuse input afterwards. If input is a seed this verifier pushed itself,
+// that is remembered, so declaring it again cannot hide a push that a
+// goroutine healing a 403 or 422 is about to rely on.
 func (s *RXVerifier) SetCurrentSeed(input []byte) {
 	s.seedMu.Lock()
 	defer s.seedMu.Unlock()
-	s.seeds = s.seeds[:0]
+	var gen uint64
+	for _, k := range s.seeds {
+		if bytes.Equal(k.seed, input) {
+			gen = k.gen
+			break
+		}
+	}
+	s.seeds = nil
 	if input != nil {
-		s.seeds = append(s.seeds, knownSeed{seed: bytes.Clone(input)})
+		s.seeds = []knownSeed{{seed: bytes.Clone(input), gen: gen}}
 	}
 }
 
