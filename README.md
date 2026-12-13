@@ -307,6 +307,67 @@ and amount) before retrying.
   definitive. `SendXMR` and `WalletHTTPClient` never resend a request that
   may have been delivered.
 
+## Rolling out 1.2.0 with randomx-service
+
+What a pool on go-xmr-lib 1.1.x sees from the
+[Jagtech fork](https://github.com/Jagtech-Services/randomx-service) of
+randomx-service, versions 1.1.0 and 1.2.0, and the order to upgrade in.
+
+A 1.1.x verifier remembers one seed. It pushes a seed that differs from the
+one it remembers, and pushes the remembered one again when a hash is
+answered 403. A 422 (the daemon does not hold the seed) is returned as an
+error, and nothing is pushed. Every request, a push included, ends after
+the verifier's timeout, 10 seconds by default. Both fork versions answer 403
+only until they have loaded their first seed since they started, and 422
+from then on for a seed they do not hold. So a 1.1.x verifier sees:
+
+| Event | Fork 1.1.0 | Fork 1.2.0 |
+| --- | --- | --- |
+| The daemon was restarted | A verifier that hashes before the first seed is pushed gets 403, pushes its seed and recovers. A verifier with another seed that hashes later gets 422 for every hash. | The same, except that a hash that arrives while the first seed is being loaded gets 403 too. |
+| Its seed was evicted, because other clients used `-seeds` other seeds | 422 for every hash. | The same. |
+| Epoch change: it pushes the new seed | The load starts once every other connection to the daemon has ended (see [Pre-warming the next seed](#pre-warming-the-next-seed)). From the first push until the seed is loaded (full memory: about 15 to 30 seconds) no request on a new connection is answered. Pushes and hashes that wait longer than 10 seconds fail with a timeout. | Hashes with the seeds already held go on. Pushes of the new seed fail with a timeout after 10 seconds each until the seed is loaded (full memory: about 15 to 30 seconds on an idle machine, a few minutes under full hashing load), and so do the shares that need it. |
+
+The 422 state ends only when the verifier's seed changes, at the next epoch
+of its chain (up to about 2.8 days on Monero), or when its process is
+restarted. A randomx-service shared by 1.1.x pools with different seeds
+(other chains or networks) must therefore not be restarted or replaced on
+its own: the pool that hashes first recovers, and each of the others fails
+every share with `seed in the hashing daemon does not match provided seed`.
+An eviction does the same to the pool whose seed it was.
+
+A 1.2.0 verifier pushes its seed again on a 422 as on a 403 and retries the
+hash once, so it recovers from a restart and from an eviction by itself,
+with either fork version. Its pushes are bounded by `SeedTimeout` (2
+minutes), not by the 10 seconds.
+
+The order:
+
+1. Move every pool process that uses a randomx-service to go-xmr-lib 1.2.0.
+   It works with the fork's 1.1.0, so this needs no change to the service.
+2. Then, or together with step 1 but not before it, replace that
+   randomx-service with the fork's 1.2.0. Each verifier pushes its seed
+   again with its next hash, and that call waits for the seed to be loaded.
+3. Only now pre-warm the next seed (see
+   [Pre-warming the next seed](#pre-warming-the-next-seed)). Under full
+   hashing load the fork's 1.2.0 can take longer to load a full-memory seed
+   than `SeedTimeout`. A push that times out does not stop the load, and a
+   later push of that seed waits for the same load; pre-warming keeps all of
+   it off the share path.
+
+If a 1.1.x pool has to stay on a shared randomx-service, restart its
+processes right after every restart of that service.
+
+A pool's own retries do not replace this order. A pool that tries a hash
+up to three times, 50 and 100 milliseconds apart, on any error outlasts a
+dropped connection. It does not outlast the 422 state of a 1.1.x verifier or
+a seed load. With 1.1.x an answer the library does not know, such as a 500,
+comes back as no hash and no error, and a caller that does not check for
+the missing hash counts the share as invalid. With 1.2.0 every answer other
+than a hash is an error, so such a caller retries it instead. An attempt
+that finds the seed missing pushes it and waits for the load, for up to
+`SeedTimeout` per push; `Hash` adds no deadline of its own, `HashWithContext`
+takes one.
+
 ## Upgrading from 1.1.x
 
 Source-incompatible changes (from `gorelease -base=v1.1.0`):
