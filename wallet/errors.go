@@ -21,6 +21,17 @@ import (
 // cause stays reachable through errors.Is / errors.As as well.
 var ErrAmbiguousBroadcast = errors.New("xmr wallet rpc: ambiguous result, transaction may have been broadcast")
 
+// ErrNotRelayed is returned by SendXMR when monero-wallet-rpc built the
+// transfer but did not hand it to the daemon because the wallet cannot sign
+// it alone: a watch-only wallet answers with an unsigned_txset and a multisig
+// wallet with a multisig_txset. Nothing was broadcast, so this outcome is
+// definitive. The receipt returned with it carries the set.
+var ErrNotRelayed = errors.New("xmr wallet rpc: transfer not relayed: the wallet returned a transaction set to sign")
+
+// ErrNoTxHash is returned by SendXMR, wrapped in ErrAmbiguousBroadcast, when
+// the wallet answered "transfer" with a result but no transaction hash.
+var ErrNoTxHash = errors.New("xmr wallet rpc: transfer result has no valid transaction hash")
+
 // transferRefusedCodes is the allowlist of monero-wallet-rpc JSON-RPC error
 // codes that prove a "transfer" call did not hand a transaction to the
 // daemon. Every other code, including ones added by later wallet versions, is
