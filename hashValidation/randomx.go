@@ -29,10 +29,14 @@ import (
 // saturated with near-idle CPU.
 //
 // A RandomX hash round-trip against a healthy daemon completes in
-// milliseconds, so ten seconds is ample for /hash and /info. If one takes
-// longer, the daemon is stuck or busy rebuilding a dataset (randomx-service
-// pauses hashing while it reseeds), and the caller needs the call to fail
-// rather than lose a worker.
+// milliseconds, so ten seconds is ample for /hash and /info. A hash can take
+// longer while the daemon loads a seed. randomx-service up to 1.1.0 pauses
+// every hash until the load is done. From 1.2.0 the fork keeps serving the
+// seeds it holds, but a hash for the seed being loaded waits for it. A
+// full-memory load takes about 15 to 30 seconds, longer than this bound, so
+// push the next epoch's seed before it is needed (see the README's
+// "Pre-warming the next seed"). Otherwise a slow answer means the daemon is
+// stuck, and the caller needs the call to fail rather than lose a worker.
 const DefaultRXVerifierTimeout = 10 * time.Second
 
 // DefaultRXVerifierSeedTimeout bounds every POST /seed request an RXVerifier
@@ -151,11 +155,13 @@ type RXVerifier struct {
 	// seedTimeout bounds each POST /seed, in nanoseconds; see SetSeedTimeout.
 	seedTimeout atomic.Int64
 
-	// reseedLock serializes POST /seed. randomx-service's /seed is exclusive
-	// on the daemon side (it pauses every hash until the cache is rebuilt),
-	// so letting N workers each fire their own identical reseed only stalls
-	// validation N times over. It is a 1-slot channel rather than a mutex so
-	// a waiter can still give up when its context is done.
+	// reseedLock serializes POST /seed. Loading a seed is expensive on the
+	// daemon side: randomx-service up to 1.1.0 pauses every hash until the
+	// load is done, and the fork from 1.2.0 loads one seed at a time, so a
+	// second /seed for a seed it is loading waits for that load. Letting N
+	// workers each fire their own identical reseed only multiplies that
+	// cost. It is a 1-slot channel rather than a mutex so a waiter can still
+	// give up when its context is done.
 	reseedLock chan struct{}
 }
 
