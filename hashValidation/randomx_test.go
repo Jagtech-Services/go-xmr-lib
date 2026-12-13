@@ -40,10 +40,11 @@ func TestRXVerifierHashAgainstLiveDaemon(t *testing.T) {
 	}
 
 	// Same input + same seed must reproduce the exact same hash --
-	// RandomX is deterministic. This is the property share_processor's
-	// hash validation depends on: the value returned here must be
-	// byte-for-byte comparable against what a leaf node's own RandomX
-	// hash produced for the same input/seed.
+	// RandomX is deterministic. This is the property a pool's share
+	// validation depends on: the value returned here must be
+	// byte-for-byte comparable against the RandomX hash another party
+	// (the miner, or another node of the pool) computed for the same
+	// input/seed.
 	hash2, err := v.Hash([]byte("integration test input alpha"), seed)
 	if err != nil {
 		t.Fatalf("Hash (repeat): %v", err)

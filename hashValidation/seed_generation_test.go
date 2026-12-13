@@ -10,7 +10,7 @@ import (
 	"testing"
 )
 
-// Ported from the RXv2 readiness review (HV-6): SetCurrentSeed used to store
+// Ported from the RXv2 readiness review: SetCurrentSeed used to store
 // generation 0 for a seed the verifier had pushed itself. A goroutine that
 // had seen the seed at generation N, got a 422 and asked for a forced push
 // then saw 0 != N, assumed another goroutine had already pushed, skipped the
@@ -68,7 +68,7 @@ func TestReviewSetCurrentSeedDefeatsForcedReseed(t *testing.T) {
 	}
 }
 
-// Ported from the review (HV-6): a forced push that raced with
+// Ported from the same review: a forced push that raced with
 // SetCurrentSeed for the same seed was skipped, so ForceSeedWithContext could
 // return nil without sending anything.
 func TestReviewForceSeedSkippedAfterSetCurrentSeed(t *testing.T) {

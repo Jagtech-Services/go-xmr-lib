@@ -25,9 +25,9 @@ import (
 // The zero-value http.Client this type previously used had NO timeout at all,
 // so a single hung request against randomx-service (GC pause, seed-cache
 // thrash under memory pressure, etc.) blocked the calling goroutine forever.
-// In go-crypto-pool that goroutine is a slot in a bounded share-validation
-// worker pool, so every hang permanently consumed a worker until the pool
-// saturated with near-idle CPU.
+// For a caller that validates shares in a bounded worker pool, that goroutine
+// is one of its workers, so every hang permanently consumed a worker until
+// the pool saturated with near-idle CPU.
 //
 // A RandomX hash round-trip against a healthy daemon completes in
 // milliseconds, so ten seconds is ample for /hash and /info. Loading a seed
@@ -64,12 +64,12 @@ const DefaultRXVerifierSeedTimeout = 2 * time.Minute
 // Why this exists at all: an RXVerifier built on a bare &http.Client{} has a
 // nil Transport, so net/http silently falls back to http.DefaultTransport,
 // whose MaxIdleConnsPerHost is 2. Every RXVerifier only ever talks to a single
-// host (one randomx-service daemon), and go-crypto-pool drives it from a
-// bounded validation worker pool sized to runtime.NumCPU() -- so with the
-// stdlib default, exactly 2 of those workers got to reuse a warm connection
-// and every other worker paid a fresh connect()/accept()/teardown on every
-// single Hash call, with the just-used connection thrown away instead of
-// returned to the pool. That is connection churn masquerading as backend
+// host (one randomx-service daemon), and the mining pool this was written for
+// drives it from a bounded validation worker pool sized to runtime.NumCPU() --
+// so with the stdlib default, exactly 2 of those workers got to reuse a warm
+// connection and every other worker paid a fresh connect()/accept()/teardown
+// on every single Hash call, with the just-used connection thrown away instead
+// of returned to the pool. That is connection churn masquerading as backend
 // latency: the observed production symptom was the RandomX validation queue
 // backing up while host CPU sat nearly idle, because most of the wall clock in
 // the request path was socket setup rather than RandomX compute.
@@ -78,13 +78,12 @@ const DefaultRXVerifierSeedTimeout = 2 * time.Minute
 //
 //   - The pool only ever needs one connection per concurrently in-flight
 //     request, and concurrency here is capped by the caller's RandomX worker
-//     pool. The largest real worker count deployed across the SXMR fleet today
-//     is 128 (sxmr-phx-dump's runtime.NumCPU()), so 128 is the actual number
-//     this has to cover.
-//   - 1024 is 8x that, which leaves genuine headroom for an operator who
-//     explicitly raises -randomx-workers past NumCPU (the flag allows it) and
-//     for a process that runs more than one verifier against the same daemon,
-//     without being effectively unbounded.
+//     pool. The largest worker pool known in production when this number was
+//     chosen had 128 workers, one per CPU thread of its host
+//     (runtime.NumCPU()), so 128 is the actual number this has to cover.
+//   - 1024 is 8x that, which leaves genuine headroom for a caller that sizes
+//     its worker pool above NumCPU and for a process that runs more than one
+//     verifier against the same daemon, without being effectively unbounded.
 //   - The cost of the ceiling being generous is only the idle sockets actually
 //     opened -- idle conns are reaped by IdleConnTimeout (90s, inherited from
 //     http.DefaultTransport) and a few KB of kernel/socket state each. On a
@@ -393,15 +392,15 @@ func (s *RXVerifier) hash(ctx context.Context, algorithm string, input []byte, s
 	sentAt := s.pushCount()
 	hash, err := s.doHash(ctx, algorithm, input, seed)
 
-	// PRODUCTION INCIDENT (2026-10-11, jagtech sxmr/Tari leaf fleet): the
-	// check above only catches a seed CHANGE from this verifier's own point of
-	// view. If randomx-service restarts underneath this process it answers
-	// every /hash with 403 until it is seeded again, and if the seed was
-	// evicted (another client pushed more seeds than the daemon has slots) it
-	// answers 422 -- while this verifier's cache still says the seed is there. There is no reconnect event to hook for an HTTP client,
-	// so those two statuses are the only signal that the cache is stale. Push
-	// the seed unconditionally and retry once. Deterministic request errors
-	// (400/413/415) are never retried.
+	// PRODUCTION INCIDENT (2026-10-11): the check above only catches a seed
+	// CHANGE from this verifier's own point of view. If randomx-service
+	// restarts underneath this process it answers every /hash with 403 until
+	// it is seeded again, and if the seed was evicted (another client pushed
+	// more seeds than the daemon has slots) it answers 422 -- while this
+	// verifier's cache still says the seed is there. There is no reconnect
+	// event to hook for an HTTP client, so those two statuses are the only
+	// signal that the cache is stale. Push the seed unconditionally and retry
+	// once. Deterministic request errors (400/413/415) are never retried.
 	if errors.Is(err, ErrNotInitialized) || errors.Is(err, ErrBadSeed) {
 		if rerr := s.reseed(ctx, seed, true, sentAt); rerr != nil {
 			return nil, rerr

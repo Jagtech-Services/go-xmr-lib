@@ -153,8 +153,8 @@ func TestReseedFailureIsSharedWithQueuedCallers(t *testing.T) {
 		}
 	})
 
-	// The pools call Hash. After a daemon restart every /hash gets 403 and
-	// heals with a forced push; those pushes share a failure too.
+	// The same for callers of Hash. After a daemon restart every /hash gets
+	// 403 and heals with a forced push; those pushes share a failure too.
 	t.Run("Hash healing a 403", func(t *testing.T) {
 		g := newGate(t)
 		d := newSeedPushDaemon(t, func(_ int64, w http.ResponseWriter, r *http.Request) {
