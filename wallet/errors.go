@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"net"
+	"net/http"
 	"strings"
 
 	"github.com/Jagtech-Services/go-xmr-lib/internal/jsonrpc"
@@ -80,6 +81,41 @@ var transferRefusedCodes = map[int]string{
 	-32700: "parse error",
 }
 
+// transferRefusedStatuses is the allowlist of HTTP statuses that prove a
+// "transfer" request was refused before monero-wallet-rpc's JSON-RPC handler
+// ran. Each is a refusal of the request as sent, answered by whichever server
+// first looked at it, whether that is the wallet's HTTP server or a proxy in
+// front of it, and none is sent after a request has been forwarded and acted
+// on. The handler itself never answers with any of them: it reports a
+// malformed or unknown call as HTTP 200 with a JSON-RPC error.
+//
+//   - 400 Bad Request: the request could not be parsed as HTTP.
+//   - 401 Unauthorized, 407 Proxy Authentication Required: wallet-rpc's
+//     --rpc-login or a proxy wants credentials; checked before dispatch.
+//   - 403 Forbidden: refused by policy before dispatch.
+//   - 404 Not Found: the URL is not the JSON-RPC endpoint.
+//   - 405 Method Not Allowed: the method was refused.
+//   - 411 Length Required, 413 Content Too Large, 414 URI Too Long,
+//     431 Request Header Fields Too Large: refused before the body was read.
+//
+// Everything else is ambiguous, notably every 3xx (redirects are not
+// followed, so the call reached a server that answered with one), 408 (Envoy
+// and similar proxies answer it when the forwarded request's upstream has not
+// replied in time), 409, 425, 429, 499, every 5xx (a gateway timing out on a
+// wallet that went on to relay) and any status not listed here.
+var transferRefusedStatuses = map[int]bool{
+	http.StatusBadRequest:                  true,
+	http.StatusUnauthorized:                true,
+	http.StatusForbidden:                   true,
+	http.StatusNotFound:                    true,
+	http.StatusMethodNotAllowed:            true,
+	http.StatusProxyAuthRequired:           true,
+	http.StatusLengthRequired:              true,
+	http.StatusRequestEntityTooLarge:       true,
+	http.StatusRequestURITooLong:           true,
+	http.StatusRequestHeaderFieldsTooLarge: true,
+}
+
 // classifyTransferError wraps err in ErrAmbiguousBroadcast unless it belongs to
 // one of the few classes where the wallet is known not to have relayed.
 //
@@ -104,9 +140,7 @@ func transferDefinitelyNotRelayed(err error) bool {
 	if !errors.As(err, &transport) {
 		var httpErr *jsonrpc.HTTPError
 		if errors.As(err, &httpErr) {
-			// A 4xx is the wallet (or a proxy) refusing the request. A 5xx can
-			// be a gateway timing out on a wallet that went on to relay.
-			return httpErr.StatusCode >= 400 && httpErr.StatusCode < 500
+			return transferRefusedStatuses[httpErr.StatusCode]
 		}
 		var respErr *jsonrpc.ResponseError
 		if errors.As(err, &respErr) {

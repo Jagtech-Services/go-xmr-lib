@@ -134,19 +134,49 @@ func TestSendXMR_ContextTimeoutIsAmbiguous(t *testing.T) {
 	}
 }
 
-// TestSendXMR_NonSuccessStatus covers a mock server returning a non-2xx status. Both
-// classes must produce a distinct status-code error carrying a snippet of the body.
-// A 4xx is the wallet (or a proxy) refusing the request, which is a definitive
-// outcome. A 5xx is not: a gateway that timed out on a wallet which went on to relay
-// answers 502/504, so it must be classified as ErrAmbiguousBroadcast.
+// TestSendXMR_NonSuccessStatus covers a mock server returning a non-2xx status. Every
+// status must produce a distinct status-code error carrying a snippet of the body.
+// Only statuses that mean the request was refused before wallet-rpc's handler ran
+// are definitive. Everything else is ErrAmbiguousBroadcast: a gateway that timed out
+// on a wallet which went on to relay answers 502/504, Envoy answers 408 once a
+// forwarded request's upstream stays silent too long, and a status this library does
+// not know cannot be trusted either.
 func TestSendXMR_NonSuccessStatus(t *testing.T) {
 	for status, wantAmbiguous := range map[int]bool{
-		http.StatusBadRequest:          false,
-		http.StatusUnauthorized:        false,
-		http.StatusNotFound:            false,
-		http.StatusInternalServerError: true,
-		http.StatusBadGateway:          true,
-		http.StatusGatewayTimeout:      true,
+		http.StatusBadRequest:                  false,
+		http.StatusUnauthorized:                false,
+		http.StatusForbidden:                   false,
+		http.StatusNotFound:                    false,
+		http.StatusMethodNotAllowed:            false,
+		http.StatusProxyAuthRequired:           false,
+		http.StatusLengthRequired:              false,
+		http.StatusRequestEntityTooLarge:       false,
+		http.StatusRequestURITooLong:           false,
+		http.StatusRequestHeaderFieldsTooLarge: false,
+
+		http.StatusMultipleChoices:      true,
+		http.StatusMovedPermanently:     true,
+		http.StatusFound:                true,
+		http.StatusSeeOther:             true,
+		http.StatusTemporaryRedirect:    true,
+		http.StatusPermanentRedirect:    true,
+		http.StatusPaymentRequired:      true,
+		http.StatusNotAcceptable:        true,
+		http.StatusRequestTimeout:       true,
+		http.StatusConflict:             true,
+		http.StatusGone:                 true,
+		http.StatusUnsupportedMediaType: true,
+		http.StatusTeapot:               true,
+		http.StatusMisdirectedRequest:   true,
+		http.StatusTooEarly:             true,
+		http.StatusTooManyRequests:      true,
+		499:                             true, // nginx: client closed request
+		http.StatusInternalServerError:  true,
+		http.StatusNotImplemented:       true,
+		http.StatusBadGateway:           true,
+		http.StatusServiceUnavailable:   true,
+		http.StatusGatewayTimeout:       true,
+		599:                             true,
 	} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(status)
@@ -271,5 +301,20 @@ func TestSendXMR_ClosesResponseBody(t *testing.T) {
 	}
 	if !closed {
 		t.Error("SendXMR() did not close the HTTP response body")
+	}
+}
+
+// The definitive statuses are exactly the ones TestSendXMR_NonSuccessStatus
+// expects to be definitive; anything added to the allowlist needs a reason
+// in errors.go and a line in that table.
+func TestTransferRefusedStatusesAreExactlyTheRefusals(t *testing.T) {
+	want := []int{400, 401, 403, 404, 405, 407, 411, 413, 414, 431}
+	if len(transferRefusedStatuses) != len(want) {
+		t.Fatalf("transferRefusedStatuses has %d entries, want %d (%v)", len(transferRefusedStatuses), len(want), want)
+	}
+	for _, status := range want {
+		if !transferRefusedStatuses[status] {
+			t.Errorf("status %d missing from transferRefusedStatuses", status)
+		}
 	}
 }
