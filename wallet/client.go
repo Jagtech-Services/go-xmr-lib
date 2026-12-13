@@ -68,14 +68,17 @@ func (c *Client) call(ctx context.Context, method string, params any, out any) e
 // the transfer may have been broadcast even though this call returned an
 // error, and retrying blindly can pay twice. Every failure is reported as
 // ambiguous unless it is known that the wallet did not relay: the request was
-// never sent, the connection could not be established, the wallet answered
-// with a 4xx status, or it answered with one of the JSON-RPC error codes that
-// monero-wallet-rpc only raises before it hands the transaction to the daemon
-// (for example -17, not enough money; the full list and its source are on
-// transferRefusedCodes in errors.go). Any other JSON-RPC error is ambiguous:
-// -38 (no connection to daemon), -4 (generic transfer error) and -1 (unknown
-// error) can all be raised after the signed transaction was sent to monerod.
-// A 5xx status, a timeout, a dropped connection and an unreadable response are
+// never sent, the connection could not be established, the request was
+// refused with one of the HTTP statuses that mean it never reached
+// wallet-rpc's handler (400, 401, 403, 404, 405, 407, 411, 413, 414 and 431;
+// see transferRefusedStatuses in errors.go), or the wallet answered with one
+// of the JSON-RPC error codes that monero-wallet-rpc only raises before it
+// hands the transaction to the daemon (for example -17, not enough money; the
+// full list and its source are on transferRefusedCodes). Any other JSON-RPC
+// error is ambiguous: -38 (no connection to daemon), -4 (generic transfer
+// error) and -1 (unknown error) can all be raised after the signed
+// transaction was sent to monerod. Every other HTTP status (3xx, 408, 429,
+// 5xx, ...), a timeout, a dropped connection and an unreadable response are
 // ambiguous too.
 //
 // A JSON-RPC error is returned as an *RPCError, wrapped in
