@@ -29,14 +29,20 @@ import (
 // saturated with near-idle CPU.
 //
 // A RandomX hash round-trip against a healthy daemon completes in
-// milliseconds, so ten seconds is ample for /hash and /info. A hash can take
-// longer while the daemon loads a seed. randomx-service up to 1.1.0 pauses
-// every hash until the load is done. From 1.2.0 the fork keeps serving the
-// seeds it holds, but a hash for the seed being loaded waits for it. A
-// full-memory load takes about 15 to 30 seconds, longer than this bound, so
-// push the next epoch's seed before it is needed (see the README's
-// "Pre-warming the next seed"). Otherwise a slow answer means the daemon is
-// stuck, and the caller needs the call to fail rather than lose a worker.
+// milliseconds, so ten seconds is ample for /hash and /info. Loading a seed
+// takes longer, about 15 to 30 seconds in full-memory mode, and what a hash
+// does meanwhile depends on the daemon. randomx-service up to 1.1.0 starts a
+// load only once every other connection to it has ended, and from the push
+// until the load is done it answers no request on a new connection, so a
+// hash sent on one meanwhile can fail with this timeout. From 1.2.0 the fork
+// keeps serving the seeds it holds and answers a hash for any other seed,
+// the one being loaded included, at once: with 422, or with 403 until it has
+// loaded its first seed. The verifier then pushes that seed, which joins the
+// load and is bounded by SeedTimeout instead of this timeout, and retries
+// the hash once. Pushing the next epoch's seed before it is needed (see the
+// README's "Pre-warming the next seed") keeps that wait away from the epoch
+// change. Otherwise a slow answer means the daemon is stuck, and the caller
+// needs the call to fail rather than lose a worker.
 const DefaultRXVerifierTimeout = 10 * time.Second
 
 // DefaultRXVerifierSeedTimeout bounds every POST /seed request an RXVerifier
@@ -155,13 +161,16 @@ type RXVerifier struct {
 	// seedTimeout bounds each POST /seed, in nanoseconds; see SetSeedTimeout.
 	seedTimeout atomic.Int64
 
-	// reseedLock serializes POST /seed. Loading a seed is expensive on the
-	// daemon side: randomx-service up to 1.1.0 pauses every hash until the
-	// load is done, and the fork from 1.2.0 loads one seed at a time, so a
-	// second /seed for a seed it is loading waits for that load. Letting N
-	// workers each fire their own identical reseed only multiplies that
-	// cost. It is a 1-slot channel rather than a mutex so a waiter can still
-	// give up when its context is done.
+	// reseedLock serializes POST /seed, so that callers that need the same
+	// seed at the same time send one push. randomx-service up to 1.1.0
+	// answers no request on a new connection while a seed load is pending,
+	// and upstream loads the seed again on every /seed, even one it holds,
+	// so N identical pushes could stall hashing N times over. From 1.2.0 the
+	// fork keeps hashing with the seeds it holds while it loads another,
+	// builds one seed at a time and makes a /seed for a seed it is already
+	// loading join that load, so a second identical push would only wait for
+	// the same build. It is a 1-slot channel rather than a mutex so a waiter
+	// can still give up when its context is done.
 	reseedLock chan struct{}
 }
 
@@ -306,8 +315,11 @@ func (s *RXVerifier) Hash(input []byte, seed []byte) ([]byte, error) {
 // returned hash is non-nil and exactly HashSize bytes whenever err is nil.
 //
 // If the daemon turns out not to hold the seed this call needs (it restarted
-// and answers 403, or the seed was evicted or never pushed and it answers
-// 422) the seed is pushed again and the hash retried exactly once.
+// and answers 403, or the seed was evicted, never pushed or, from
+// randomx-service 1.2.0, is still being loaded, and it answers 422) the seed
+// is pushed again and the hash retried exactly once. The push returns once
+// the daemon holds the seed, so the call can take as long as loading it,
+// bounded by SeedTimeout and ctx.
 //
 // Upstream randomx-service holds one seed, so hashing against two seeds
 // through it rebuilds the dataset on every switch. The Jagtech fork holds
