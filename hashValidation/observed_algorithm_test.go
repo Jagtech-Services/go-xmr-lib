@@ -45,7 +45,7 @@ func variantHash(alg string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// The default mode both pools use: no variant chosen. The first variant the
+// The default mode: no variant chosen (no SetAlgorithm). The first variant the
 // daemon reports is remembered and any later change fails the call.
 func TestDefaultModeRemembersReportedVariant(t *testing.T) {
 	seed := []byte("seed")
@@ -150,10 +150,10 @@ func TestDefaultModeRemembersReportedVariant(t *testing.T) {
 	}
 }
 
-// A pool in default mode (no SetAlgorithm, as both pools run) keeps
-// validating when randomx-service is rolled back from the fork to a build
-// without the RandomX-Algorithm header: such a build computes rx/0, the
-// variant remembered, so no hash fails and nothing has to be reset.
+// A pool in default mode (no SetAlgorithm) keeps validating when
+// randomx-service is rolled back from the fork to a build without the
+// RandomX-Algorithm header: such a build computes rx/0, the variant
+// remembered, so no hash fails and nothing has to be reset.
 func TestDefaultModeSurvivesRollbackToDaemonWithoutHeader(t *testing.T) {
 	var header atomic.Value
 	header.Store(AlgorithmRX0) // the fork with its default -algo

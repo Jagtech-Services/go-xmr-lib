@@ -70,7 +70,7 @@ func newConnCountingDaemon(t *testing.T, delay time.Duration) (*httptest.Server,
 // hashStorm fires workers concurrent Hash calls per round, for rounds rounds,
 // waiting for every call in a round to finish before starting the next. The
 // barrier is the point: each round is a genuine burst of `workers` simultaneous
-// requests, exactly how leaf-direct's bounded randomxPool dispatches, and the
+// requests, the way a bounded pool of validation workers sends them, and the
 // gap between rounds is where connection reuse either happens or doesn't.
 func hashStorm(t *testing.T, v *RXVerifier, seed []byte, workers, rounds int) {
 	t.Helper()
@@ -134,8 +134,7 @@ func TestConnectionReuseUnderConcurrentHashing(t *testing.T) {
 		// worker pools this client is driven from in production.
 		workers = 64
 		// 4 rounds so reuse-vs-churn is visible: churn scales with rounds,
-		// reuse does not. Same proof shape used for the go-crypto-pool
-		// legacytransport fix.
+		// reuse does not.
 		rounds = 4
 		// Per-request server-side delay standing in for RandomX compute, long
 		// enough that all `workers` requests are genuinely in flight together.
@@ -259,9 +258,10 @@ func TestDefaultTransportIsPooled(t *testing.T) {
 }
 
 // TestPooledCeilingCoversRealWorkerPools ties the chosen numbers to the reason
-// they were chosen: they must cover the largest RandomX worker pool actually
-// deployed (128 on sxmr-phx-dump's NumCPU()) with real headroom for an operator
-// who raises -randomx-workers past NumCPU, while staying finite.
+// for them: they must cover the largest RandomX worker pool known in
+// production at the time (128 workers, one per CPU thread of its host) with
+// real headroom for a caller that sizes its worker pool above NumCPU, while
+// staying finite.
 func TestPooledCeilingCoversRealWorkerPools(t *testing.T) {
 	const largestDeployedWorkerPool = 128
 

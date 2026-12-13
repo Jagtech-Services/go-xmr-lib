@@ -23,8 +23,8 @@ const stubHashHex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1
 
 // newHangingDaemon returns a server whose every handler blocks until either the
 // (very long) sleep elapses or the client hangs up. This is the shape of the
-// real failure that hung go-crypto-pool's validation workers forever: the
-// daemon accepts the connection and then simply never answers.
+// real failure that hung a pool's validation workers forever: the daemon
+// accepts the connection and then simply never answers.
 //
 // The handler drains the request body and then selects on r.Context().Done()
 // purely so httptest.Server.Close() doesn't block for the full sleep once the
@@ -517,13 +517,13 @@ func newUninitializedDaemon(t *testing.T) (*httptest.Server, *int64) {
 
 // TestHashSelfHealsAfterRandomxServiceRestart is THE regression test for the
 // 2026-10-11 production incident: randomx-service restarts independently of
-// leaf-direct/leaf-solo (a separate process on the same host) and comes back
-// up uninitialized, while this verifier's own currentSeed cache still
-// (incorrectly, from the daemon's point of view) believes the seed is
+// the pool process that uses it (a separate process on the same host) and
+// comes back up uninitialized, while this verifier's own currentSeed cache
+// still (incorrectly, from the daemon's point of view) believes the seed is
 // already known-good from before the restart -- i.e. NO seed CHANGE is ever
-// detected, which is exactly the scenario that left a real leaf permanently
-// answering 403 for 20+ minutes with zero shares accepted until an operator
-// also restarted leaf-direct itself.
+// detected. That is exactly the scenario in which a production pool process
+// got 403 for every hash for 20+ minutes, with zero shares accepted, until an
+// operator restarted that process too.
 //
 // Before the fix: HashWithContext only reseeds when seedMatches(seed) is
 // false. Here it is deliberately pre-seeded to already equal the seed being
