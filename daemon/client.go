@@ -9,6 +9,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/Jagtech-Services/go-xmr-lib/internal/httpclient"
 	"github.com/Jagtech-Services/go-xmr-lib/internal/jsonrpc"
 	"github.com/Jagtech-Services/go-xmr-lib/support"
 )
@@ -17,7 +18,12 @@ import (
 // by any Client whose HTTPClient is nil. It is exported so callers can replace
 // it (e.g. to change the timeout or transport); http.DefaultClient has no
 // timeout at all.
-var DaemonHTTPClient = &http.Client{Timeout: 30 * time.Second}
+//
+// It does not follow redirects: monerod never sends one, so a 3xx comes from
+// something in between and is returned as an *HTTPError. A replacement should
+// keep that (set CheckRedirect to return http.ErrUseLastResponse); with Go's
+// default policy a 307 or 308 re-sends the call to whatever host it names.
+var DaemonHTTPClient = &http.Client{Timeout: 30 * time.Second, CheckRedirect: httpclient.RefuseRedirects}
 
 // RPCError is a JSON-RPC error object returned by monerod, for example for an
 // unknown block hash. Retrieve it with errors.As to read the code.
@@ -37,7 +43,13 @@ var ErrStatus = errors.New("daemon returned a non-OK status")
 type Client struct {
 	// URL is the JSON-RPC endpoint, e.g. "http://127.0.0.1:18081/json_rpc".
 	URL string
-	// HTTPClient is the client to use; nil means DaemonHTTPClient.
+	// HTTPClient is the client to use; nil means DaemonHTTPClient. It is
+	// used as given and never modified, so its redirect policy applies: Go's
+	// default follows up to 10 redirects, re-sending the call (307, 308) to
+	// whatever host a redirect names or turning it into a GET (301, 302,
+	// 303). monerod never redirects; set CheckRedirect to return
+	// http.ErrUseLastResponse, as DaemonHTTPClient does, to get any 3xx back
+	// as an *HTTPError instead.
 	HTTPClient *http.Client
 }
 
