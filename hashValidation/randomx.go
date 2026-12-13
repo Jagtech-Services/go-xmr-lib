@@ -123,7 +123,8 @@ type RXVerifier struct {
 	httpSession *http.Client
 	uri         string
 
-	// seedMu guards seeds, seedSlots, seedGen and algorithm. RXVerifier
+	// seedMu guards seeds, seedSlots, seedGen, algorithm and
+	// observedAlgorithm. RXVerifier
 	// instances are shared across go-crypto-pool's multi-goroutine validation
 	// pool, so every read and write of them has to be synchronized. It is an
 	// RWMutex because the common case by far is Hash observing a seed that is
@@ -142,6 +143,9 @@ type RXVerifier struct {
 	// algorithm is the variant HashWithContext asks for; empty leaves the
 	// choice to the daemon.
 	algorithm string
+	// observedAlgorithm is the first non-empty RandomX-Algorithm a daemon
+	// reported for a request that named no variant; see ObservedAlgorithm.
+	observedAlgorithm string
 
 	// seedTimeout bounds each POST /seed, in nanoseconds; see SetSeedTimeout.
 	seedTimeout atomic.Int64
@@ -282,7 +286,9 @@ func (s *RXVerifier) Hash(input []byte, seed []byte) ([]byte, error) {
 //
 // What is returned is the RAW RandomX hash for the variant chosen with
 // SetAlgorithm, or for the daemon's default variant if none was chosen (see
-// CheckAlgorithm). Use HashAlgorithmWithContext to pick the variant per call.
+// CheckAlgorithm). With none chosen, a daemon that reports the variant it used
+// must keep reporting the same one (see ObservedAlgorithm). Use
+// HashAlgorithmWithContext to pick the variant per call.
 // It is not a PoW commitment: where the chain compares a commitment against
 // the difficulty, pass the result through Commitment.
 //
@@ -373,9 +379,15 @@ func (s *RXVerifier) doHash(ctx context.Context, algorithm string, input []byte,
 	defer drainAndClose(resp)
 	switch resp.StatusCode {
 	case http.StatusOK:
-		// A daemon that predates the header ignores it and answers with its
-		// only variant. Whatever came back is then not what was asked for.
-		if got := resp.Header.Get(algorithmHeader); algorithm != "" && !strings.EqualFold(got, algorithm) {
+		got := resp.Header.Get(algorithmHeader)
+		if algorithm == "" {
+			if err := s.observeDefaultAlgorithm(got); err != nil {
+				return nil, err
+			}
+		} else if !strings.EqualFold(got, algorithm) {
+			// A daemon that predates the header ignores it and answers with
+			// its only variant. Whatever came back is then not what was
+			// asked for.
 			if got == "" {
 				got = "no " + algorithmHeader + " response header (daemon does not select the variant per request)"
 			}
@@ -551,6 +563,11 @@ func knownAlgorithm(algorithm string) bool {
 // sends no choice and leaves it to the daemon, which is the only mode an
 // upstream randomx-service understands.
 //
+// Every successful call, including one that sets the variant already in use,
+// also forgets the variant remembered from the daemon's answers (see
+// ObservedAlgorithm). After deliberately restarting the daemon with another
+// default variant, call SetAlgorithm("") to accept it.
+//
 // See HashAlgorithmWithContext for what the daemon has to support.
 func (s *RXVerifier) SetAlgorithm(algorithm string) error {
 	if algorithm != "" && !knownAlgorithm(algorithm) {
@@ -559,7 +576,57 @@ func (s *RXVerifier) SetAlgorithm(algorithm string) error {
 	s.seedMu.Lock()
 	defer s.seedMu.Unlock()
 	s.algorithm = algorithm
+	s.observedAlgorithm = ""
 	return nil
+}
+
+// ObservedAlgorithm returns the variant the daemon reported, in its
+// RandomX-Algorithm response header, for the first hash request that named no
+// variant (HashWithContext or Hash with no SetAlgorithm choice), or "" if
+// there has been none or the daemon does not send the header, as upstream
+// randomx-service does not.
+//
+// Once a variant is remembered, every later answer to such a request must
+// report the same one, compared without regard to case. An answer that
+// reports another variant, or none, fails that call with ErrAlgorithmMismatch
+// and returns no hash, so a daemon restarted with a different -algo cannot
+// slip hashes of the wrong variant into share validation. The remembered
+// value is kept until SetAlgorithm is called. Requests that name a variant
+// (HashAlgorithmWithContext, or with SetAlgorithm set) neither set nor check
+// it: their answer must confirm the variant asked for instead.
+func (s *RXVerifier) ObservedAlgorithm() string {
+	s.seedMu.RLock()
+	defer s.seedMu.RUnlock()
+	return s.observedAlgorithm
+}
+
+// observeDefaultAlgorithm checks got, the RandomX-Algorithm header of a 200
+// answer to a request that named no variant, against the variant remembered
+// from earlier answers, remembering got if there is none yet. Concurrent
+// first answers agree on one of them: the first to take the write lock.
+func (s *RXVerifier) observeDefaultAlgorithm(got string) error {
+	s.seedMu.RLock()
+	seen := s.observedAlgorithm
+	s.seedMu.RUnlock()
+	if seen == "" {
+		if got == "" {
+			return nil // nothing reported yet, as from upstream randomx-service
+		}
+		s.seedMu.Lock()
+		if s.observedAlgorithm == "" {
+			s.observedAlgorithm = got
+		}
+		seen = s.observedAlgorithm
+		s.seedMu.Unlock()
+	}
+	if strings.EqualFold(got, seen) {
+		return nil
+	}
+	if got == "" {
+		got = "no " + algorithmHeader + " response header"
+	}
+	return fmt.Errorf("%w: %s reported %s for a request that named no variant, after earlier answers reported %s",
+		ErrAlgorithmMismatch, s.uri, got, seen)
 }
 
 // Algorithm returns the variant set with SetAlgorithm, or "" if the choice is
@@ -575,8 +642,9 @@ func (s *RXVerifier) Algorithm() string {
 // ErrAlgorithmMismatch if not.
 //
 // With no variant chosen (see SetAlgorithm) that means want is the daemon's
-// default. With one chosen, it must be want and the daemon must list it among
-// the variants it selects per request. Call this once at startup so a
+// default, and also the variant remembered from its answers if there is one
+// (see ObservedAlgorithm). With one chosen, it must be want and the daemon
+// must list it among the variants it selects per request. Call this once at startup so a
 // verifier pointed at the wrong daemon, or at one too old to serve rx/2,
 // fails loudly instead of rejecting every share.
 func (s *RXVerifier) CheckAlgorithm(ctx context.Context, want string) error {
@@ -588,6 +656,9 @@ func (s *RXVerifier) CheckAlgorithm(ctx context.Context, want string) error {
 	if chosen == "" {
 		if info.Algorithm != want {
 			return fmt.Errorf("%w: %s defaults to %q, want %q", ErrAlgorithmMismatch, s.uri, info.Algorithm, want)
+		}
+		if seen := s.ObservedAlgorithm(); seen != "" && !strings.EqualFold(seen, want) {
+			return fmt.Errorf("%w: %s answered hash requests with %q, want %q", ErrAlgorithmMismatch, s.uri, seen, want)
 		}
 		return nil
 	}
