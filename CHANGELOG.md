@@ -1,5 +1,40 @@
 # Changelog
 
+## [1.2.0](https://github.com/Jagtech-Services/go-xmr-lib/compare/v1.0.4...v1.2.0) (2026-12-14)
+
+
+### Features
+
+* **hashValidation:** give POST /seed its own, longer timeout ([674a075](https://github.com/Jagtech-Services/go-xmr-lib/commit/674a075808735c756214b9af90efb79e935e443a))
+* **hashValidation:** remember the variant the daemon reports in default mode ([5584516](https://github.com/Jagtech-Services/go-xmr-lib/commit/558451611d3f089184b3a401b9ecce014af27e38))
+* **hashValidation:** report the fork's 1.2.0 /info fields in ValidatorInfo ([597b797](https://github.com/Jagtech-Services/go-xmr-lib/commit/597b7972901b6b8169b132f8c6859908efb08f59))
+* **hashValidation:** select the RandomX variant per request and track seed slots ([c2eb78f](https://github.com/Jagtech-Services/go-xmr-lib/commit/c2eb78f1f949753701cfe000be7c8029e16e118a))
+
+
+### Bug Fixes
+
+* **daemon:** keep the daemon's fields when support refuses a template ([df60d3c](https://github.com/Jagtech-Services/go-xmr-lib/commit/df60d3ca10bba1163a8c08fdf70364b7f19f284a))
+* **daemon:** send params as an object, return JSON-RPC errors, add Client and SubmitBlock ([75e8c82](https://github.com/Jagtech-Services/go-xmr-lib/commit/75e8c82b8f4bbb5f66ff418cfca29740a1e3ee31))
+* do not follow HTTP redirects in the daemon, wallet and RandomX clients ([b6b1f30](https://github.com/Jagtech-Services/go-xmr-lib/commit/b6b1f309d313f474b5b2c5c73833e01e92874487))
+* **hashValidation:** count an answer without the variant header as rx/0 ([fb1884f](https://github.com/Jagtech-Services/go-xmr-lib/commit/fb1884fa7d6a3351254fad6b68f1763194b9fe60))
+* **hashValidation:** keep a forced reseed from being skipped after SetCurrentSeed ([e671241](https://github.com/Jagtech-Services/go-xmr-lib/commit/e6712412148cd4ddb2ce5e3c83e6e9728e86432a))
+* **hashValidation:** make Commitment reject a hash that is not 32 bytes ([cb92975](https://github.com/Jagtech-Services/go-xmr-lib/commit/cb929751f8ce60b2eae5f8cec0c1403e138450ed))
+* **hashValidation:** never return a nil hash without an error, heal seed mismatches, serialize reseeds ([edef355](https://github.com/Jagtech-Services/go-xmr-lib/commit/edef355ad25880054595c103888041816e9bd48b))
+* **hashValidation:** resend a request that met the daemon's idle close ([3c44092](https://github.com/Jagtech-Services/go-xmr-lib/commit/3c44092c149e1b744eb1a025a98209fc08a3ccad))
+* **hashValidation:** share a failed seed push with the callers queued for it ([a6fab96](https://github.com/Jagtech-Services/go-xmr-lib/commit/a6fab96cf9441ee599a6bf932d0284e875fff2a2))
+* **proto:** correct go_package and carry next_seed_hash on BlockTemplate ([ccc4a48](https://github.com/Jagtech-Services/go-xmr-lib/commit/ccc4a48bd1fa512791c03a8fe8aa0486631efe52))
+* **support:** refuse an address whose public keys Monero refuses ([5f5273a](https://github.com/Jagtech-Services/go-xmr-lib/commit/5f5273a90b5037a0e325dc8b41de821e8d7fa263))
+* **support:** serialize the tx count as a varint, bounds-check template parsing, validate address length ([ded4805](https://github.com/Jagtech-Services/go-xmr-lib/commit/ded4805ba8a3aa1435f8f894a5d8526fe134f05b))
+* **wallet:** do not report a transfer without a transaction hash as success ([240c023](https://github.com/Jagtech-Services/go-xmr-lib/commit/240c02311b8502bc785eb54a960df70e923a4d5d))
+* **wallet:** treat every unconfirmed transfer outcome as ambiguous, report store errors ([2063e8a](https://github.com/Jagtech-Services/go-xmr-lib/commit/2063e8ae6be34d849cb5375bd1d257a236a359d4))
+* **wallet:** treat only refusal HTTP statuses as definitive for transfers ([be266eb](https://github.com/Jagtech-Services/go-xmr-lib/commit/be266eb7283fa1675626edcbf203afa4e2b8928c))
+* **wallet:** treat transfer JSON-RPC errors as ambiguous unless proven pre-commit ([b4e5636](https://github.com/Jagtech-Services/go-xmr-lib/commit/b4e5636c232005687048561683e830767b70cf9b))
+
+
+### Miscellaneous Chores
+
+* remove Python packaging files committed by mistake ([63da5d0](https://github.com/Jagtech-Services/go-xmr-lib/commit/63da5d0b32cdc011740ff035d9144921bda07d53))
+
 ## [1.1.0](https://github.com/Jagtech-Services/go-xmr-lib/compare/v1.0.4...v1.1.0) (2026-10-28)
 
 
